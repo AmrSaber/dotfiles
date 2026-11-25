@@ -58,9 +58,9 @@ export function renderCatalogue(root: string, facts: Fact[]): string {
 function instructions(): string {
   return [
     "## Organic facts",
-    "Organic facts are Markdown files that hold knowledge you would otherwise have to rediscover: user preferences, project and tool knowledge, and findings from research or digging. Each entry in the `<organic-facts>` block is one file: its full path and a description of when it is relevant. Think of facts as factual skills that only contain information about certain topic.",
+    "Organic facts are Markdown files that hold knowledge you would otherwise have to rediscover: user preferences, project and tool knowledge, and findings from research or digging. Each entry in the `<organic-facts>` block is one file: its full path and a description of what the file helps with. Think of facts as factual skills that only contain information about certain topic.",
     "### Reading",
-    "- When an entry might be relevant to what you are doing, read the file before you act or search elsewhere.",
+    "- Read facts generously. If an entry seems relevant to your task, its area, or the tools involved, it's fine to read it before you act or search elsewhere. A description doesn't list everything a file contains, so a file might help even when the description doesn't name your exact task. Reading a file that turns out to be useless costs little. Missing a fact that would have saved you an investigation costs much more.",
     "- The facts are plain Markdown files under the facts directory named in the block. You can use ordinary search (grep, ripgrep, glob, ...) there to find facts that descriptions don't point to, for example by keyword.",
     "- Treat each file as a nearly self-contained reference for one topic, fact, or group of facts. Common facts can live in their own files and be referenced from others.",
     "- If you had to search, ask the user, or dig for information that a fact file should have covered, the file is incomplete. Update it with the missing context.",
@@ -69,7 +69,7 @@ function instructions(): string {
     "- Don't record volatile facts (package versions, build numbers).",
     "- Group facts. Add a new file only when what you want to write fits no existing file. Search existing files first and update them.",
     "- Directories matter. Keep files of the same topic in the same directory, and use subdirectories for subtopics.",
-    "- Start every file with front-matter containing a `description`. It says when the file is needed or relevant, so that you can decide whether to read it. It must not contain facts itself.",
+    "- Start every file with front-matter containing a `description`. It lets readers decide whether to read the file, and must not contain facts itself. Write it as the continuation of \"This fact helps you ...\" or \"This fact helps you understand ...\", for example \"decide how to configure the editor: keymaps and plugins.\" Don't start with \"Use when\", \"Use this to\", \"Read when\", or similar.",
     "- Cite each block of information: `[source: URL, repository path, or message reference — YYYY-MM-DD]` below a heading or beside an assertion. Use the real capture date and never invent a source. Subsections inherit the parent source.",
     "- Replace outdated statements in place. Don't keep changelogs or migration narration. Preserve uncertainty and conflicting evidence instead of picking a side by recency.",
     "- Facts describe what is not what was, unless the history is important for the context (e.g. something that was tried and caused problems, so we don't try it again)",
