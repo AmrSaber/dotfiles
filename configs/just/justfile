@@ -35,6 +35,16 @@ update:
   #!/usr/bin/env zsh
   source ~/.zshrc
 
+  coloured 2 "Updating dotfiles"
+  { cd ~/.dotfiles && git pull; } || gum style --foreground 1 "Could not update dotfiles"
+  echo
+
+  if command -v omz &>/dev/null; then
+    coloured 2 "Updating omz"
+    ( omz update )
+    echo
+  fi
+
   coloured 2 "Updating system packages"
   if command -v dnf &>/dev/null; then
     sudo dnf upgrade -y
@@ -80,12 +90,6 @@ update:
   uv tool upgrade --all
   echo
 
-  if command -v omz &>/dev/null; then
-    coloured 2 "Updating omz"
-    omz update
-    echo
-  fi
-
   coloured 2 "Updating bin"
   if command -v bin &>/dev/null; then
     bin update -y
@@ -95,13 +99,7 @@ update:
   fi
   echo
 
-  # Update dotfiles
-  coloured 2 "Updating dotfiles"
-  { cd ~/.dotfiles && git pull; } || gum style --foreground 1 "Could not update dotfiles"
-  echo
-
   just check-fedora-system-update
-alias up := update
 
 # Check if there is a new system release
 check-fedora-system-update:
