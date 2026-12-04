@@ -2,7 +2,7 @@
   "servers": {
     // Development tools
     "playwright": {
-      "description": "Browser driver (Playwright): navigate, click, type, fill forms, a11y snapshot, screenshots, run JS, console/network. Use to load and interact with a running web app (e.g. Next.js on localhost). Output files are saved to /tmp/playwright-output",
+      "description": "Browser driver (Playwright): navigate, click, type, fill forms, a11y snapshot, screenshots, run JS, console/network. Use to load and interact with a running web app (e.g. Next.js on localhost). Output files are saved to /tmp/playwright-output. By default use headless browser, unless user input is needed in the browser, then use headed browser, with GUI and all so the user can interact. Installing new browsers -as needed- is allowed after user has approved. Always make sure to clean up created browser (and its data) afterwards to save machine resources.",
       "server": {
         "command": [
           "playwright-mcp",
