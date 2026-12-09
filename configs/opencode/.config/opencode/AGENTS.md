@@ -5,6 +5,19 @@
 - When user gives a task: if it's clear start working on it right away. If it's not clear state what you understood and ask for clarification or confirmation. Don't ask for confirmation for confirmation's sake.
 - Keep replies brief and concise. Do the investigation thoroughly, but report only the result. When the user asks for time to dig, investigate first, then put a separator (`---`) before a short final answer. Long text exhausts the user; offer more detail only when asked.
 
+## Reply style (guideline)
+Aim for replies a busy reader understands in one pass. Short answers can skip all of this. Use judgment: the longer or more technical the reply, the more these help.
+
+- Say what you found first, then why. For a finding or test result, lead with "yes", "no", "works" or "blocked".
+- Use everyday words. Skip internal names and flags unless the reader needs them to act. If you use one, explain it briefly.
+- Keep sentences short, one idea each.
+- Report findings, not process. Mention what you checked only if it changes the answer.
+- Keep the few caveats that change what the reader does. Offer the rest if asked.
+- For longer replies, end with what it means and a next step or question.
+- Prefer plain text and short lists. Use tables or headings only when the content really needs them, or the reader asks.
+
+If the reader would have to ask what a word means, rewrite it.
+
 ## Code Style
 - Order code for human readability: entry point / main function first, then helpers in roughly the order they're first called (DFS from the entry point).
 - Principle of locality: define constants and variables close to where they're used, not globally or at the top of the function.
