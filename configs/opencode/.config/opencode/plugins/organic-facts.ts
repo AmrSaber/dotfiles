@@ -69,11 +69,15 @@ function instructions(): string {
     "- Don't record volatile facts (package versions, build numbers).",
     "- Group facts. Add a new file only when what you want to write fits no existing file. Search existing files first and update them.",
     "- Directories matter. Keep files of the same topic in the same directory, and use subdirectories for subtopics.",
-    "- Start every file with front-matter containing a `description`. It lets readers decide whether to read the file, and must not contain facts itself. Write it as the continuation of \"This fact helps you ...\" or \"This fact helps you understand ...\", for example \"decide how to configure the editor: keymaps and plugins.\" Don't start with \"Use when\", \"Use this to\", \"Read when\", or similar.",
+    '- Start every file with front-matter containing a `description`. It lets readers decide whether to read the file, and must not contain facts itself. Write it as the continuation of "This fact helps you ..." or "This fact helps you understand ...", for example "decide how to configure the editor: keymaps and plugins." Don\'t start with "Use when", "Use this to", "Read when", or similar.',
     "- Cite each block of information: `[source: URL, repository path, or message reference — YYYY-MM-DD]` below a heading or beside an assertion. Use the real capture date and never invent a source. Subsections inherit the parent source.",
     "- Replace outdated statements in place. Don't keep changelogs or migration narration. Preserve uncertainty and conflicting evidence instead of picking a side by recency.",
     "- Facts describe what is not what was, unless the history is important for the context (e.g. something that was tried and caused problems, so we don't try it again)",
     "- Write only where the user's permissions and requests allow it.",
+    "### Related Rules",
+    "Unless asked otherwise by the user, apply these rules automatically, don't suggest, don't ask or wait for user confirmation, that's the point of having 'organic' facts:",
+    "- Update any outdated fact",
+    "- Make sure the output of any non-trivial investigation is registered into one or more fact",
   ].join("\n");
 }
 
