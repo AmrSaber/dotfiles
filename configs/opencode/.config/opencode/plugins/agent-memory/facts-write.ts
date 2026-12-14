@@ -84,6 +84,9 @@ function apply(input: WriteFactInput, absolute: string): WriteFactResult {
   if (mode === "append") {
     const added = input.content.trim();
     if (existing!.includes(added)) return unchanged(path, mode, existing!, currentMtime!);
+    // Haiku tends to append a reworded copy of something the file already says; a human decides those.
+    const twin = input.actor === "distiller" ? nearDuplicate(existing!, added) : undefined;
+    if (twin) return fail(`Near-duplicate of existing text in ${path}: "${twin.slice(0, 80)}".`, "Skip it, or use `replace` to update that passage in place.");
     next = insert(existing!, added, input.heading);
   } else {
     const built = withDescription(input);
@@ -105,6 +108,25 @@ function apply(input: WriteFactInput, absolute: string): WriteFactResult {
   indexNow(path, next, mtime);
   record(input, existing, next);
   return { ok: true, path, mode, changed: true, mtime, bytes: Buffer.byteLength(next) };
+}
+
+const STOP = new Set("the a an and or of to in on for is are was were be it this that with as by at from".split(" "));
+const stem = (w: string) => w.replace(/(ing|ed|es|s)$/, "");
+const words = (text: string) => new Set(text.replace(/\[source:[^\]]*\]/g, " ").toLowerCase().match(/[a-z0-9_]{3,}/g)?.filter((w) => !STOP.has(w)).map(stem) ?? []);
+
+// Overlap coefficient on content words, so a short restatement of a long paragraph still counts.
+// shortcut: lexical only, so a paraphrase with different words slips through; upgrade with embeddings if it matters.
+function nearDuplicate(existing: string, added: string): string | undefined {
+  const mine = words(added);
+  if (mine.size < 6) return undefined;
+  for (const paragraph of existing.split(/\n{2,}/)) {
+    const theirs = words(paragraph);
+    if (theirs.size < 6) continue;
+    let shared = 0;
+    for (const w of mine) if (theirs.has(w)) shared++;
+    if (shared / Math.min(mine.size, theirs.size) >= 0.6) return paragraph.trim();
+  }
+  return undefined;
 }
 
 function unchanged(path: string, mode: string, content: string, mtime: number): WriteFactResult {

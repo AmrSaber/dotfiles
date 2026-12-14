@@ -4,7 +4,7 @@ import { mkdir, readdir, rename, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import type { Snapshot } from "./worker";
+import { drainSpool, type Snapshot } from "./worker";
 import { isDisabled, subscribeTurnEnds } from "./events";
 import { logLine } from "./log";
 import { tryLock } from "./lock";
@@ -50,7 +50,7 @@ export async function registerCapture(ctx: Plugin.Context, options: CaptureOptio
     const release = tryLock(join(dataDir(), "locks", `capture-${sessionID}.lock`));
     if (!release) return;
     try {
-      const snapshot = await buildSnapshot(sessionID);
+      const snapshot = await buildSnapshot(ctx, sessionID);
       if (!snapshot.messages.length) return;
       await writeSpool(sessionID, snapshot);
       await launchSafely();
@@ -62,41 +62,69 @@ export async function registerCapture(ctx: Plugin.Context, options: CaptureOptio
     }
   }
 
-  async function buildSnapshot(sessionID: string): Promise<Snapshot> {
-    const messages = await ctx.session.context({ sessionID });
-    const info: any = await ctx.session.get({ sessionID }).catch((error: unknown) => {
-      logLine("ERROR", `session.get ${sessionID} failed: ${String(error)}`);
-      return undefined;
-    });
-    const out: Snapshot["messages"] = [];
-    for (const message of messages as any[]) {
-      if (message.type === "user") {
-        const text = String(message.text ?? "").trim();
-        if (text) out.push({ id: message.id, role: "user", ts: toMs(message.time?.created), text });
-      } else if (message.type === "assistant") {
-        const { text, tools } = fromAssistantParts(message.content);
-        if (text || tools.length) out.push({ id: message.id, role: "assistant", ts: toMs(message.time?.created), text, tools });
-      }
-    }
-    return {
-      session: {
-        id: sessionID,
-        title: info?.title ?? null,
-        directory: info?.location?.directory ?? info?.directory ?? null,
-        parentId: info?.parentID ?? null,
-        createdAt: info ? toMs(info.time?.created) : null,
-        updatedAt: info ? toMs(info.time?.updated) : null,
-      },
-      messages: out,
-    };
-  }
-
   async function launchSafely() {
     try {
       await launch();
     } catch (error) {
       logLine("ERROR", `worker launch failed: ${String(error)}`);
     }
+  }
+}
+
+async function buildSnapshot(ctx: Plugin.Context, sessionID: string): Promise<Snapshot> {
+  const messages = await ctx.session.context({ sessionID });
+  const info: any = await ctx.session.get({ sessionID }).catch((error: unknown) => {
+    logLine("ERROR", `session.get ${sessionID} failed: ${String(error)}`);
+    return undefined;
+  });
+  const out: Snapshot["messages"] = [];
+  for (const message of messages as any[]) {
+    if (message.type === "user") {
+      const text = String(message.text ?? "").trim();
+      if (text) out.push({ id: message.id, role: "user", ts: toMs(message.time?.created), text });
+    } else if (message.type === "assistant") {
+      const { text, tools } = fromAssistantParts(message.content);
+      if (text || tools.length) out.push({ id: message.id, role: "assistant", ts: toMs(message.time?.created), text, tools });
+    }
+  }
+  return {
+    session: {
+      id: sessionID,
+      title: info?.title ?? null,
+      directory: info?.location?.directory ?? info?.directory ?? null,
+      parentId: info?.parentID ?? null,
+      createdAt: info ? toMs(info.time?.created) : null,
+      updatedAt: info ? toMs(info.time?.updated) : null,
+    },
+    messages: out,
+  };
+}
+
+// Spool the session's latest state and drain it into the database in this process, then return.
+// The distiller needs this because the usual capture is asynchronous (a detached worker): without it, a turn-end
+// event could reach the distiller before the turn's messages are in the database. A busy worker lock only delays
+// the drain, so wait for this session's snapshots to disappear from the spool, up to `timeoutMs`.
+export async function captureNow(ctx: Plugin.Context, sessionID: string, timeoutMs = 10_000) {
+  const snapshot = await buildSnapshot(ctx, sessionID);
+  if (!snapshot.messages.length) return;
+  await writeSpool(sessionID, snapshot);
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    drainSpool();
+    if (!(await spoolHasSession(sessionID))) return;
+    if (Date.now() >= deadline) {
+      logLine("ERROR", `captureNow: spool for ${sessionID} not drained within ${timeoutMs} ms`);
+      return;
+    }
+    await Bun.sleep(100);
+  }
+}
+
+async function spoolHasSession(sessionID: string): Promise<boolean> {
+  try {
+    return (await readdir(spoolDir())).some((name) => name.startsWith(`${sessionID}.`) && name.endsWith(".json"));
+  } catch {
+    return false;
   }
 }
 

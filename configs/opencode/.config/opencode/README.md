@@ -77,7 +77,7 @@ facts/
 
 ## agent-memory
 
-agent-memory stores every user and assistant message in one SQLite database and lets agents search it. Phase 1 covers capture, backfill, search tools, and a CLI. Phase 2 adds automatic recall: a background worker injects relevant past messages into the session's instructions. The design lives in `notes/agent-memory-design.md`.
+agent-memory stores every user and assistant message in one SQLite database and lets agents search it. Phase 1 covers capture, backfill, search tools, and a CLI. Phase 2 adds automatic recall: a background worker injects relevant past messages into the session's instructions. Phase 3 adds the distiller, which turns finished turns into searchable episodes and validated facts. The design lives in `notes/agent-memory-design.md`.
 
 ### Files
 
@@ -102,6 +102,10 @@ agent-memory stores every user and assistant message in one SQLite database and 
 | `plugins/agent-memory/facts.ts` | Facts directory, front-matter parse, heading chunking, mtime+hash index sync, `searchFacts`. |
 | `plugins/agent-memory/facts-write.ts` | The one validated, atomic, locked and logged write path for facts. |
 | `plugins/agent-memory/facts-rules.ts` | `FACTS_RULES`, `agentInstructions()` and `renderCatalogue()`. |
+| `plugins/agent-memory/distill.ts` | The distiller: per-session flock loop, chunking, Haiku call, fact validation and writing, atomic commit, queue and event wiring. |
+| `plugins/agent-memory/distill-prompt.ts` | The distiller prompt (SOP plus `FACTS_RULES`). |
+| `plugins/agent-memory/distill-state.ts` | Watermark and retry state, backoff, pending-session query, `distill_log`, status lines, one-time warning. |
+| `plugins/agent-memory/episodes.ts` | Insert, search and list episodes. |
 | `plugins/agent-memory/lock.ts` | Non-blocking and timeout `flock` helpers. |
 | `plugins/agent-memory/cli.ts` | Command-line access to all of the above. |
 | `plugins/agent-memory/paths.ts`, `log.ts` | Data locations and the failure log. |
@@ -116,6 +120,28 @@ Facts are Markdown files; the SQLite tables `fact_files`, `fact_chunks` and `fac
 - Every write appends a JSON line to `~/.agent-memory/facts-writes.log` (time, session, actor, kind, path, mode, hashes, short before and after excerpts). Review it or use `git diff` in the facts repository.
 - Automatic recall also searches the facts index. Fact hits show as `fact: <path> › <heading>` and rank slightly above messages with an equal score.
 - `AGENT_MEMORY_FACTS=on` injects the facts catalogue and the new agent instructions. It's off by default while the `organic-facts` plugin still does that job. Don't enable both.
+
+### Distiller
+
+After a turn ends (`session.execution.succeeded`), and for any backlog at plugin start, the distiller reads the session's messages after its watermark and asks the fast model for episodes and facts.
+
+- **Input.** Messages after `distill_state.last_seq`, read from the database. Capture is asynchronous (spool plus a detached worker), so the distiller first calls `captureNow(sessionID)`, which spools and drains in-process, so the newest turn is in the database before it reads. Chunks hold at most about 12,000 characters, split on message boundaries. Tool calls show names only, never outputs. One model call per chunk, 60 s timeout.
+- **Prompt.** The SOP, `FACTS_RULES` verbatim, the facts catalogue, the top 5 existing fact snippets that match the chunk, and the current `User/preferences.md` (6,000 characters at most).
+- **Episodes** (at most 4 per run): title, 2 to 6 sentence summary, also-known-as keywords, source message IDs. They are indexed in `episodes_fts`. Recall rescales their bm25 scores so the best episode ties with the best message (a small index scores weakly in absolute terms), then ranks them above facts and messages in recall and in `memory_search` (`kind: "all"` lists episodes first).
+- **Facts** (at most 3 per run). Code enforces: valid kind, a concrete source (URL, repository path, ticket or `msg_…` ID), a `[source: …, today]` block in the content, existing message IDs that belong to the distilled session, and for decisions and preferences a cited user-role message. A `replace` is allowed only for a file shown in full to the model and must keep most of its lines. Rejections go to `distill_log.rejections_json`. Writes go through `writeFact` with actor `distiller`, so they land in `facts-writes.log`. A stale base triggers one re-merge, then a drop.
+- **Skips.** Opted-out sessions (children inherit), sessions whose first message starts with "You are a subagent", fewer than 2 new messages, and `AGENT_MEMORY_DISTILL=false`. Skipped sessions move the watermark, so turning memory on later does not distill what was said while it was off. The startup sweep ignores sessions older than 30 days.
+- **Failures.** Retries after 30 s, 2 min, 10 min, 1 h and 6 h. The next failure parks the session as `failed`. `memory_status` and `doctor` list failed sessions, and the next model call gets one `<memory-warning>` naming `agent-memory.log` and `cli.ts doctor`. `cli.ts distill --session ID --force` retries.
+
+**Concurrency model.**
+
+1. Every turn-end event reaches every plugin instance, and the CLI can run too. A per-session non-blocking `flock` (`locks/distill-<session>.lock`) lets one run at a time.
+2. A caller first sets `distill_state.dirty=1`, then tries the lock. The loser returns. The holder clears the flag before each pass and loops again when the flag is set or new messages arrived. A burst of N events gives one run, plus at most one follow-up.
+3. After releasing the lock, the holder checks the flag once more, so a flag set during release is not lost.
+4. In one process a bounded queue (session IDs only, deduplicated, oldest first) feeds at most `AGENT_MEMORY_DISTILL_CONCURRENCY` model calls. Across processes the per-session lock covers it.
+5. Episodes and the watermark commit in one transaction with `UPDATE … WHERE last_seq = ?`. A stale writer changes no row and rolls back.
+6. Facts are written before the commit, under the facts-write lock from step 1 (two sessions can write one file). A fact whose source block is already in the file is a no-op, so a crash before the commit duplicates nothing on retry. The kernel drops the flock of a dead process.
+
+Tables: `distill_state` (watermark, dirty flag, status, attempts, next try), `episodes` (+ `episodes_fts`), `distill_log` (one row per chunk: timings, episode and fact counts by kind, rejections, error).
 
 ### Data locations
 
@@ -134,6 +160,9 @@ Facts are Markdown files; the SQLite tables `fact_files`, `fact_chunks` and `fac
 | `AGENT_MEMORY_FACTS` | `on` injects the facts catalogue and instructions. Default off. |
 | `ORGANIC_FACTS_DIR` | Facts directory. Default `~/.agent-memory/facts`. |
 | `AGENT_MEMORY_RECALL` | `false`, `0`, or `no` turns automatic recall off for every session. Capture and tools stay on. |
+| `AGENT_MEMORY_DISTILL` | `false`, `0`, or `no` turns the distiller off. |
+| `AGENT_MEMORY_DISTILL_CONCURRENCY` | Model calls in flight per plugin instance. Default 2, at most 8. |
+| `AGENT_MEMORY_DISTILL_MAX_AGE_DAYS` | The startup sweep skips sessions whose last message is older. Default 30. |
 | `OC_FAST_MODEL` | Model for the recall worker, as `providerID/modelID` or a bare model ID (provider `amazon-bedrock`). Default `amazon-bedrock/global.anthropic.claude-haiku-5-5`. |
 
 ### How capture works
@@ -155,11 +184,11 @@ Registered in the `memory` namespace with Code Mode enabled.
 
 | Tool | Purpose |
 | --- | --- |
-| `memory_search` | Keyword search. Terms are OR by default; `includeAll` requires all. A trailing `*` is a prefix. Identifiers match their parts (`AgentCoreScorer` finds "agent core scorer"). At most 3 hits per session. |
+| `memory_search` | Keyword search over episodes and messages (`kind`: `all` default, `episodes`, `messages`). Terms are OR by default; `includeAll` requires all. A trailing `*` is a prefix. Identifiers match their parts (`AgentCoreScorer` finds "agent core scorer"). At most 3 hits per session. |
 | `memory_context` | Messages around a message ID. |
 | `memory_get` | One full message, paged by `offset` and `length`. |
 | `memory_sessions` | List sessions by title, directory, or date. |
-| `memory_status` | Counts, database size, last capture, spool backlog, last error. |
+| `memory_status` | Counts, database size, last capture, spool backlog, last error, recall health, distiller backlog, failed sessions, facts written in 7 days. |
 
 Results are text, capped at about 12,000 characters, and start with a notice that the content is untrusted data.
 
@@ -204,6 +233,10 @@ bun plugins/agent-memory/cli.ts status
 bun plugins/agent-memory/cli.ts backfill --from-opencode --from-palace
 bun plugins/agent-memory/cli.ts backup ~/backups/memory.db
 bun plugins/agent-memory/cli.ts injections --limit 20
+bun plugins/agent-memory/cli.ts distill --session <id> [--dry-run] [--force]
+bun plugins/agent-memory/cli.ts distill --all-pending
+bun plugins/agent-memory/cli.ts episodes --session <id>
+bun plugins/agent-memory/cli.ts facts-log --limit 20
 bun plugins/agent-memory/cli.ts reindex
 bun plugins/agent-memory/cli.ts doctor
 ```

@@ -328,11 +328,26 @@ test("a v3 database migrates to v4 and keeps its data", () => {
   db.query("UPDATE meta SET value='3' WHERE key='schema_version'").run();
   db.close();
   const migrated = openDb();
-  expect(schemaVersion(migrated)).toBe(4);
+  expect(schemaVersion(migrated)).toBe(5);
   expect((migrated.query("SELECT COUNT(*) n FROM messages").get() as any).n).toBe(1);
   put("a.md", doc("d", "alpha"));
   syncFacts(migrated, { force: true });
   expect(searchFacts(migrated, { terms: ["alpha"] })).toHaveLength(1);
   migrated.close();
-  expect(schemaVersion(openDb())).toBe(4);
+  expect(schemaVersion(openDb())).toBe(5);
+});
+
+test("a distiller append that restates existing text is rejected, but the same text from an agent goes through", async () => {
+  const { writeFact } = await import("../plugins/agent-memory/facts-write");
+  const root = process.env.ORGANIC_FACTS_DIR!;
+  const base = { root, path: "Topic/dup.md", description: "understand the slack workspace recording" };
+  const first = await writeFact({ ...base, mode: "create", actor: "distiller", content: "The bridge calls auth.test once per thread and stores workspace and workspace_url in thread metadata. [source: msg_a in ses_1, 2026-12-10]" } as any);
+  expect(first.ok).toBe(true);
+  const restated = "Workspace and workspace_url are stored in the thread metadata after one auth.test call per thread. [source: msg_b in ses_1, 2026-12-11]";
+  const rejected = await writeFact({ ...base, mode: "append", actor: "distiller", content: restated } as any);
+  expect(rejected.ok).toBe(false);
+  expect((rejected as any).error).toContain("Near-duplicate");
+  expect((await writeFact({ ...base, mode: "append", actor: "agent", content: restated } as any)).ok).toBe(true);
+  const fresh = await writeFact({ ...base, mode: "append", actor: "distiller", content: "Slack clearing agents must receive the workspace URL from the thread, never from the default workspace. [source: msg_c in ses_2, 2026-12-12]" } as any);
+  expect(fresh.ok).toBe(true);
 });

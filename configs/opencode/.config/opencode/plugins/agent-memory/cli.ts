@@ -9,6 +9,13 @@ import { dbPath } from "./paths";
 import { context, getMessage, listSessions, parseTime, search, spoolBacklog, status } from "./search";
 import { lastError } from "./log";
 import { latencyStats, recentRuns } from "./injection";
+import { distillSession, type SessionResult } from "./distill";
+import { distillSummary, pendingSessions, recentLog } from "./distill-state";
+import { listEpisodes } from "./episodes";
+import { factsDirectory } from "./facts";
+import { factsWriteLogPath } from "./paths";
+import { generateViaCli } from "./haiku";
+import { readFileSync } from "node:fs";
 
 const HELP = `agent-memory CLI
 
@@ -21,6 +28,9 @@ const HELP = `agent-memory CLI
   backfill --from-opencode [--source PATH] | --from-palace [--source PATH]   (both flags allowed)
   backup <dest>
   injections [--limit N] [--json]   recent recall runs and latency stats
+  distill [--session ID] [--all-pending] [--dry-run] [--force]   run the distiller (dry-run shows proposals and verdicts, writes nothing)
+  episodes [--session ID] [--limit N] [--json]
+  facts-log [--limit N] [--json]   recent automatic and manual fact writes
   reindex
   doctor [--json]
 
@@ -32,6 +42,7 @@ const options = {
   since: { type: "string" }, before: { type: "string" }, directory: { type: "string" }, title: { type: "string" },
   limit: { type: "string" }, offset: { type: "string" }, cap: { type: "string" }, length: { type: "string" },
   direction: { type: "string" }, count: { type: "string" },
+  "dry-run": { type: "boolean" }, "all-pending": { type: "boolean" }, force: { type: "boolean" },
   "from-opencode": { type: "boolean" }, "from-palace": { type: "boolean" }, source: { type: "string" },
 } as const;
 
@@ -112,10 +123,55 @@ async function main() {
       ].join("\n"));
       return;
     }
+    case "distill": return runDistill(path, values);
+    case "episodes": {
+      const episodes = listEpisodes(readDb(path), { sessionId: values.session?.[0], limit: num(values.limit) });
+      out(episodes, () => episodes.map((e) => `#${e.id} ${iso(e.createdAt)} ${e.sessionId} "${e.sessionTitle ?? ""}" seq ${e.fromSeq}-${e.toSeq}\n  ${e.title}\n  ${e.summary}\n  keywords: ${e.keywords}\n  messages: ${e.messageIds.join(", ")}`).join("\n\n"));
+      return;
+    }
+    case "facts-log": {
+      const lines = readFactsLog(num(values.limit) ?? 20);
+      out(lines, () => lines.map((e) => `${e.ts} ${e.actor} ${e.kind} ${e.mode} ${e.path} session=${e.sessionId ?? "-"}\n  + ${String(e.after).replace(/\s+/g, " ").slice(0, 200)}`).join("\n"));
+      return;
+    }
     case "doctor": return doctor(path, values.json ?? false);
     default:
       console.log(HELP);
       if (command) process.exitCode = 1;
+  }
+}
+
+async function runDistill(path: string, values: { session?: string[]; "all-pending"?: boolean; "dry-run"?: boolean; force?: boolean; json?: boolean }) {
+  // The distiller opens the default database, so point it at the one the CLI was given.
+  process.env.AGENT_MEMORY_DIR = dirname(path);
+  const db = readDb(path);
+  const ids = values.session ?? (values["all-pending"] ? pendingSessions(db, Date.now(), { all: values.force }).map((p) => p.sessionId) : []);
+  db.close();
+  if (!ids.length) return fail("choose --session ID or --all-pending (nothing is pending when --all-pending is empty)");
+  const results: Record<string, SessionResult> = {};
+  for (const id of ids) {
+    const started = performance.now();
+    const result = await distillSession({ generate: generateViaCli }, id, { dryRun: values["dry-run"], force: values.force });
+    results[id] = result;
+    if (values.json) continue;
+    console.log(`${id}: ${result.status}${result.reason ? ` (${result.reason})` : ""} chunks=${result.chunks.length} episodes=${result.episodes} ` +
+      `facts written=${result.factsWritten} rejected=${result.factsRejected} in ${((performance.now() - started) / 1000).toFixed(1)} s`);
+    if (!values["dry-run"]) continue;
+    for (const chunk of result.chunks) {
+      console.log(`  chunk seq ${chunk.fromSeq}-${chunk.toSeq}, haiku ${chunk.haikuMs} ms`);
+      for (const e of chunk.episodes) console.log(`  episode: ${e.title}\n    ${e.summary}\n    keywords: ${e.keywords.join(", ")}  messages: ${e.messageIds.join(", ")}`);
+      for (const f of chunk.facts) console.log(`  fact ${f.kind} ${f.path}: ${f.verdict}${f.reason ? ` (${f.reason})` : ""}`);
+      if (chunk.raw) console.log(`  raw reply:\n${chunk.raw}`);
+    }
+  }
+  if (values.json) console.log(JSON.stringify(results, null, 2));
+}
+
+function readFactsLog(limit: number): any[] {
+  try {
+    return readFileSync(factsWriteLogPath(), "utf8").split("\n").filter(Boolean).slice(-limit).map((line) => JSON.parse(line));
+  } catch {
+    return [];
   }
 }
 
@@ -159,6 +215,17 @@ function doctor(path: string, json: boolean) {
     const recent = recentRuns(db, 20);
     const failures = recent.filter((row) => row.error).length;
     checks.push({ name: "recall", ok: failures < 3, detail: `${recentRuns(db, 1).length ? `${stats.runs} landed runs, p95 ${stats.p95Ms ?? "-"} ms, ${failures}/${recent.length} recent runs failed` : "no runs logged"}` });
+    db.close();
+  }
+  if (existsSync(path)) {
+    const db = readDb(path);
+    const summary = distillSummary(db);
+    checks.push({
+      name: "distiller", ok: summary.failed.length === 0,
+      detail: `${summary.episodes} episodes, backlog ${summary.backlog}, ${summary.retrying} retrying, ${summary.failed.length} failed` +
+        `${summary.failed.map((f) => `; ${f.sessionId}: ${f.error}`).join("")}, facts last 7 days ${summary.factsWrittenWeek} written/${summary.factsRejectedWeek} rejected` +
+        `${summary.lastErrors[0] ? `, last error: ${summary.lastErrors[0].error.slice(0, 100)}` : ""}`,
+    });
     db.close();
   }
   const backlog = spoolBacklog();

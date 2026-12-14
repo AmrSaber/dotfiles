@@ -4,7 +4,7 @@ import { dirname } from "node:path";
 import { dbPath } from "./paths";
 import { expandIdentifiers, redact, type ToolRef } from "./text";
 
-export const SCHEMA_VERSION = 4;
+export const SCHEMA_VERSION = 5;
 
 export interface SessionInput {
   id: string;
@@ -51,7 +51,7 @@ export function schemaVersion(db: Database): number {
 }
 
 function migrate(db: Database) {
-  const migrations: Array<(db: Database) => void> = [migrateV1, migrateV2, migrateV3, migrateV4];
+  const migrations: Array<(db: Database) => void> = [migrateV1, migrateV2, migrateV3, migrateV4, migrateV5];
   // IMMEDIATE so two processes opening a fresh DB cannot both create the schema.
   db.transaction(() => {
     for (let version = schemaVersion(db); version < migrations.length; version++) {
@@ -173,6 +173,68 @@ function migrateV4(db: Database) {
       INSERT INTO fact_chunks_fts(fact_chunks_fts, rowid, fts_text) VALUES ('delete', old.id, old.fts_text);
       INSERT INTO fact_chunks_fts(rowid, fts_text) VALUES (new.id, new.fts_text);
     END;
+  `);
+}
+
+// Distiller state: a per-session watermark, the episodes it wrote, and one log row per chunk run.
+function migrateV5(db: Database) {
+  db.run(`
+    CREATE TABLE IF NOT EXISTS distill_state (
+      session_id TEXT PRIMARY KEY,
+      last_seq INTEGER NOT NULL DEFAULT 0,
+      dirty INTEGER NOT NULL DEFAULT 0,
+      status TEXT,
+      attempts INTEGER NOT NULL DEFAULT 0,
+      error TEXT,
+      next_try_at INTEGER,
+      updated_at INTEGER
+    );
+    CREATE TABLE IF NOT EXISTS episodes (
+      id INTEGER PRIMARY KEY,
+      session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+      title TEXT NOT NULL,
+      summary TEXT NOT NULL,
+      keywords TEXT NOT NULL DEFAULT '',
+      message_ids_json TEXT NOT NULL DEFAULT '[]',
+      from_seq INTEGER NOT NULL,
+      to_seq INTEGER NOT NULL,
+      created_at INTEGER NOT NULL,
+      fts_text TEXT NOT NULL,
+      key TEXT NOT NULL UNIQUE
+    );
+    CREATE INDEX IF NOT EXISTS episodes_session_idx ON episodes(session_id, from_seq);
+    CREATE VIRTUAL TABLE IF NOT EXISTS episodes_fts USING fts5(
+      fts_text,
+      content='episodes',
+      content_rowid='id',
+      tokenize="porter unicode61 tokenchars '_'"
+    );
+    CREATE TRIGGER IF NOT EXISTS episodes_ai AFTER INSERT ON episodes BEGIN
+      INSERT INTO episodes_fts(rowid, fts_text) VALUES (new.id, new.fts_text);
+    END;
+    CREATE TRIGGER IF NOT EXISTS episodes_ad AFTER DELETE ON episodes BEGIN
+      INSERT INTO episodes_fts(episodes_fts, rowid, fts_text) VALUES ('delete', old.id, old.fts_text);
+    END;
+    CREATE TRIGGER IF NOT EXISTS episodes_au AFTER UPDATE ON episodes BEGIN
+      INSERT INTO episodes_fts(episodes_fts, rowid, fts_text) VALUES ('delete', old.id, old.fts_text);
+      INSERT INTO episodes_fts(rowid, fts_text) VALUES (new.id, new.fts_text);
+    END;
+    CREATE TABLE IF NOT EXISTS distill_log (
+      id INTEGER PRIMARY KEY,
+      session_id TEXT NOT NULL,
+      from_seq INTEGER,
+      to_seq INTEGER,
+      started_at INTEGER NOT NULL,
+      ms INTEGER,
+      haiku_ms INTEGER,
+      episodes_n INTEGER NOT NULL DEFAULT 0,
+      facts_written_n INTEGER NOT NULL DEFAULT 0,
+      facts_rejected_n INTEGER NOT NULL DEFAULT 0,
+      facts_by_kind_json TEXT,
+      rejections_json TEXT,
+      error TEXT
+    );
+    CREATE INDEX IF NOT EXISTS distill_log_session_idx ON distill_log(session_id, id);
   `);
 }
 

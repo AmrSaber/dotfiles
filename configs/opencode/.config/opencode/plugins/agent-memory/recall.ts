@@ -3,6 +3,8 @@ import type { Database } from "bun:sqlite";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { dbExists, openDb } from "./db";
+import { takeDistillWarning } from "./distill-state";
+import { alignEpisodeScores, searchEpisodes } from "./episodes";
 import { factHitsAsHits, searchFacts, syncFacts } from "./facts";
 import { isDisabled, subscribeTurnEnds } from "./events";
 import { readFlag, writeFlag } from "./flags";
@@ -220,7 +222,9 @@ export async function registerRecall(ctx: Plugin.Context, options: RecallOptions
     let candidates = 0;
     if (query.fts.length) {
       const searchStart = now();
-      const hits = [...search(reader(), { terms: query.fts, excludeSession: sessionID, perSessionCap: 2, before: Date.now(), limit: CANDIDATES }), ...factCandidates(query.fts)]
+      const messageHits = search(reader(), { terms: query.fts, excludeSession: sessionID, perSessionCap: 2, before: Date.now(), limit: CANDIDATES });
+      const episodeHits = alignEpisodeScores(messageHits, searchEpisodes(reader(), { terms: query.fts, excludeSession: sessionID, before: Date.now(), limit: CANDIDATES }));
+      const hits = [...messageHits, ...episodeHits, ...factCandidates(query.fts)]
         .sort((a, b) => a.score - b.score).slice(0, CANDIDATES);
       searchMs = now() - searchStart;
       if (isStale(state, job)) return { haikuMs, searchMs, query, skippedReason: "superseded" };
@@ -302,6 +306,8 @@ export async function registerRecall(ctx: Plugin.Context, options: RecallOptions
   function onContext(event: { sessionID: string; system: SystemParts }) {
     try {
       event.system.push({ type: "text", text: AGENT_INSTRUCTIONS });
+      const distillWarning = takeDistillWarning();
+      if (distillWarning) event.system.push({ type: "text", text: distillWarning });
       const state = states.get(event.sessionID);
       if (!state) return;
       for (const key of ["slowWarning", "failureWarning"] as const) {

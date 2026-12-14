@@ -117,7 +117,7 @@ test("v1 and v2 databases migrate to v4 idempotently and keep their data", () =>
   db.query("UPDATE meta SET value='1' WHERE key='schema_version'").run();
   db.close();
   const migrated = openDb();
-  expect(schemaVersion(migrated)).toBe(4);
+  expect(schemaVersion(migrated)).toBe(5);
   expect((migrated.query("SELECT COUNT(*) AS n FROM messages").get() as any).n).toBe(1);
   expect(migrated.query("SELECT COUNT(*) AS n FROM injection_log").get()).toEqual({ n: 0 });
   migrated.close();
@@ -130,10 +130,10 @@ test("v1 and v2 databases migrate to v4 idempotently and keep their data", () =>
   v2.query("UPDATE meta SET value='2' WHERE key='schema_version'").run();
   v2.close();
   const upgraded = openDb();
-  expect(schemaVersion(upgraded)).toBe(4);
+  expect(schemaVersion(upgraded)).toBe(5);
   expect(upgraded.query("SELECT kept_ids_json, hits_json FROM injection_log").get()).toEqual({ kept_ids_json: null, hits_json: null });
   upgraded.close();
-  expect(schemaVersion(openDb())).toBe(4);
+  expect(schemaVersion(openDb())).toBe(5);
 });
 
 // ---- the worker, end to end with a fake context ----------------------------------------------

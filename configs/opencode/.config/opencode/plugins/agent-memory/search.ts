@@ -30,6 +30,8 @@ export interface Hit {
   score: number;
   // Set for a hit from the facts index; messageId is then `fact:<path>#<ord>`.
   fact?: { path: string; heading: string };
+  // Set for a hit from the episodes index; messageId is then `episode:<id>`.
+  episode?: { id: number; title: string; messageIds: string[] };
 }
 
 export interface StoredMessage {

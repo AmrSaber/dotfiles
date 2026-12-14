@@ -13,6 +13,7 @@ export interface StoredHit {
   title: string;
   snippet: string;
   fact?: { path: string; heading: string };
+  episode?: { id: number; title: string; messageIds: string[] };
 }
 
 export interface RunRecord {
@@ -55,18 +56,21 @@ export function toStored(hit: Hit): StoredHit {
     messageId: hit.messageId, sessionId: hit.sessionId, ts: hit.ts, role: hit.role,
     title: oneLine(hit.sessionTitle ?? "untitled"), snippet: hit.snippet.slice(0, SNIPPET_CHARS),
     ...(hit.fact ? { fact: hit.fact } : {}),
+    ...(hit.episode ? { episode: hit.episode } : {}),
   };
 }
 
 // Kept hits come first, so the cap drops new hits before old ones. Returns the hits that fit.
 export function renderBlock(hits: StoredHit[]): { block: string; hits: StoredHit[] } {
   const head = `<recalled-memory note="${NOTE}">`;
-  const tail = `Use memory_context/memory_get with the messageId for detail, or read the fact file.\n</recalled-memory>`;
+  const tail = `Use memory_context/memory_get with a messageId for detail, or read the fact file.\n</recalled-memory>`;
   const lines = [head];
   const included: StoredHit[] = [];
   let size = head.length + tail.length;
   for (const hit of hits.slice(0, MAX_HITS)) {
-    const label = hit.fact
+    const label = hit.episode
+      ? `episode [${new Date(hit.ts).toISOString().slice(0, 10)}] "${oneLine(hit.episode.title)}" (${oneLine(hit.title)}, messageIds=${hit.episode.messageIds.slice(0, 3).join(",")}, sessionId=${hit.sessionId})`
+      : hit.fact
       ? `fact: ${oneLine(hit.fact.path)}${hit.fact.heading ? ` › ${oneLine(hit.fact.heading)}` : ""}`
       : `[${new Date(hit.ts).toISOString().slice(0, 10)}] ${hit.role} in "${hit.title}" (messageId=${hit.messageId}, sessionId=${hit.sessionId})`;
     const entry = `${label}\n${neutralize(hit.snippet)}`;

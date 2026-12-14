@@ -1,5 +1,5 @@
 import type { Plugin } from "@opencode/plugin";
-import type { ModelRef } from "./model";
+import { resolveFastModel, type ModelRef } from "./model";
 
 export interface RecallQuery {
   skip: boolean;
@@ -90,4 +90,17 @@ export async function generateText(ctx: Plugin.Context, model: ModelRef, prompt:
 function clip(text: string, max: number): string {
   const flat = text.replace(/\s+/g, " ").trim();
   return flat.length > max ? `${flat.slice(0, max)}…` : flat;
+}
+
+// For the CLI, which has no plugin context: the same endpoint through the `opencode api` command.
+export async function generateViaCli(prompt: string, signal: AbortSignal): Promise<string> {
+  const proc = Bun.spawn(["opencode", "api", "post", "/api/experimental/generate/text", "--data", JSON.stringify({ model: resolveFastModel(), prompt })], {
+    stdout: "pipe", stderr: "pipe", signal,
+  });
+  const [out, err] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text()]);
+  if (await proc.exited !== 0) throw new Error(`opencode api failed: ${err.slice(0, 200)}`);
+  const body = JSON.parse(out);
+  const text = body?.data?.text ?? body?.text;
+  if (typeof text !== "string") throw new Error("generate.text returned no text");
+  return text;
 }

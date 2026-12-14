@@ -1,5 +1,6 @@
 import type { Plugin } from "@opencode/plugin";
 import { registerCapture } from "./capture";
+import { registerDistill } from "./distill";
 import { factsDirectory, listFacts } from "./facts";
 import { agentInstructions, renderCatalogue } from "./facts-rules";
 import { logLine } from "./log";
@@ -11,6 +12,8 @@ export async function registerAgentMemory(ctx: Plugin.Context): Promise<() => Pr
   try {
     cleanups.push(await registerCapture(ctx));
     cleanups.push(await registerRecall(ctx));
+    const distill = await registerDistill(ctx);
+    cleanups.push(() => distill.dispose());
     const tools = await registerTools(ctx);
     cleanups.push(() => tools.dispose());
     const facts = await ctx.session.hook("context", (event) => injectFacts(event.system));
