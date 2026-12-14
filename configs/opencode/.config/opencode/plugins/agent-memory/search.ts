@@ -1,0 +1,234 @@
+import type { Database } from "bun:sqlite";
+import { existsSync, readdirSync, statSync } from "node:fs";
+import { getMeta, schemaVersion } from "./db";
+import { lastError } from "./log";
+import { dbPath, spoolDir } from "./paths";
+import { identifierWords, type ToolRef } from "./text";
+
+export interface SearchInput {
+  terms?: string[];
+  query?: string;
+  includeAll?: boolean;
+  sessionIds?: string[];
+  excludeSession?: string;
+  roles?: string[];
+  since?: number;
+  before?: number;
+  directory?: string;
+  limit?: number;
+  offset?: number;
+  perSessionCap?: number;
+}
+
+export interface Hit {
+  messageId: string;
+  sessionId: string;
+  sessionTitle: string | null;
+  ts: number;
+  role: string;
+  snippet: string;
+  score: number;
+}
+
+export interface StoredMessage {
+  id: string;
+  sessionId: string;
+  seq: number;
+  role: string;
+  ts: number;
+  text: string;
+  tools: ToolRef[];
+}
+
+const SNIPPET_CHARS = 300;
+
+export function search(db: Database, input: SearchInput): Hit[] {
+  const terms = collectTerms(input);
+  const match = buildMatch(terms, input.includeAll ?? false);
+  if (!match) return [];
+
+  const where: string[] = ["messages_fts MATCH ?"];
+  const params: Array<string | number> = [match];
+  const addIn = (column: string, values: string[] | undefined) => {
+    if (!values?.length) return;
+    where.push(`${column} IN (${values.map(() => "?").join(",")})`);
+    params.push(...values);
+  };
+  addIn("m.session_id", input.sessionIds);
+  addIn("m.role", input.roles);
+  if (input.excludeSession) { where.push("m.session_id != ?"); params.push(input.excludeSession); }
+  if (input.since !== undefined) { where.push("m.ts >= ?"); params.push(input.since); }
+  if (input.before !== undefined) { where.push("m.ts < ?"); params.push(input.before); }
+  if (input.directory) { where.push("s.directory LIKE ? ESCAPE '\\'"); params.push(`${escapeLike(input.directory)}%`); }
+
+  const cap = input.perSessionCap ?? 3;
+  const limit = clamp(input.limit ?? 10, 1, 100);
+  const offset = Math.max(0, input.offset ?? 0);
+  // bm25() only works in the FTS query itself, so rank in an inner query and window over its score.
+  const ranked = `
+    SELECT id, session_id, title, ts, role, text, score,
+           ROW_NUMBER() OVER (PARTITION BY session_id ORDER BY score) AS rn
+    FROM (
+      SELECT m.id, m.session_id, s.title, m.ts, m.role, m.text, bm25(messages_fts) AS score
+      FROM messages_fts
+      JOIN messages m ON m.rowid = messages_fts.rowid
+      JOIN sessions s ON s.id = m.session_id
+      WHERE ${where.join(" AND ")}
+    )`;
+  const sql = `SELECT * FROM (${ranked}) ${cap > 0 ? "WHERE rn <= ?" : ""} ORDER BY score LIMIT ? OFFSET ?`;
+  if (cap > 0) params.push(cap);
+  params.push(limit, offset);
+
+  const rows = db.query(sql).all(...params) as Array<{
+    id: string; session_id: string; title: string | null; ts: number; role: string; text: string; score: number;
+  }>;
+  return rows.map((row) => ({
+    messageId: row.id,
+    sessionId: row.session_id,
+    sessionTitle: row.title,
+    ts: row.ts,
+    role: row.role,
+    snippet: makeSnippet(row.text, terms),
+    score: row.score,
+  }));
+}
+
+export function context(db: Database, messageId: string, direction: "before" | "after" | "both" = "both", count = 3): StoredMessage[] {
+  const anchor = db.query("SELECT session_id, seq FROM messages WHERE id = ?").get(messageId) as { session_id: string; seq: number } | null;
+  if (!anchor) return [];
+  const n = clamp(count, 0, 20);
+  const low = direction === "after" ? anchor.seq : anchor.seq - n;
+  const high = direction === "before" ? anchor.seq : anchor.seq + n;
+  const rows = db.query("SELECT * FROM messages WHERE session_id = ? AND seq BETWEEN ? AND ? ORDER BY seq").all(anchor.session_id, low, high);
+  return rows.map(toStored);
+}
+
+export function getMessage(db: Database, id: string, offset = 0, length?: number): (StoredMessage & { totalChars: number }) | undefined {
+  const row = db.query("SELECT * FROM messages WHERE id = ?").get(id);
+  if (!row) return undefined;
+  const message = toStored(row);
+  const totalChars = message.text.length;
+  const start = Math.max(0, offset);
+  message.text = length === undefined ? message.text.slice(start) : message.text.slice(start, start + length);
+  return { ...message, totalChars };
+}
+
+export interface SessionSummary {
+  id: string;
+  title: string | null;
+  directory: string | null;
+  parentId: string | null;
+  messages: number;
+  firstTs: number;
+  lastTs: number;
+}
+
+export function listSessions(db: Database, input: { since?: number; before?: number; directory?: string; titleQuery?: string; limit?: number } = {}): SessionSummary[] {
+  const where: string[] = [];
+  const having: string[] = [];
+  const params: Array<string | number> = [];
+  if (input.directory) { where.push("s.directory LIKE ? ESCAPE '\\'"); params.push(`${escapeLike(input.directory)}%`); }
+  if (input.titleQuery) { where.push("s.title LIKE ? ESCAPE '\\'"); params.push(`%${escapeLike(input.titleQuery)}%`); }
+  if (input.since !== undefined) { having.push("MAX(m.ts) >= ?"); params.push(input.since); }
+  if (input.before !== undefined) { having.push("MAX(m.ts) < ?"); params.push(input.before); }
+  const sql = `
+    SELECT s.id, s.title, s.directory, s.parent_id, COUNT(m.id) AS messages, MIN(m.ts) AS first_ts, MAX(m.ts) AS last_ts
+    FROM sessions s JOIN messages m ON m.session_id = s.id
+    ${where.length ? `WHERE ${where.join(" AND ")}` : ""}
+    GROUP BY s.id ${having.length ? `HAVING ${having.join(" AND ")}` : ""}
+    ORDER BY last_ts DESC LIMIT ?`;
+  const rows = db.query(sql).all(...params, clamp(input.limit ?? 20, 1, 200)) as any[];
+  return rows.map((row) => ({
+    id: row.id, title: row.title, directory: row.directory, parentId: row.parent_id,
+    messages: row.messages, firstTs: row.first_ts, lastTs: row.last_ts,
+  }));
+}
+
+export function status(db: Database, path = dbPath()) {
+  const count = (sql: string) => (db.query(sql).get() as { n: number }).n;
+  const range = db.query("SELECT MIN(ts) AS first, MAX(ts) AS last FROM messages").get() as { first: number | null; last: number | null };
+  return {
+    schemaVersion: schemaVersion(db),
+    sessions: count("SELECT COUNT(*) AS n FROM sessions"),
+    messages: count("SELECT COUNT(*) AS n FROM messages"),
+    firstMessageTs: range.first,
+    lastMessageTs: range.last,
+    dbBytes: existsSync(path) ? statSync(path).size : 0,
+    lastCaptureAt: getMeta(db, "last_capture_at") ?? null,
+    spoolBacklog: spoolBacklog(),
+    lastError: lastError() ?? null,
+  };
+}
+
+export function spoolBacklog(): number {
+  try {
+    return readdirSync(spoolDir()).filter((name) => name.endsWith(".json")).length;
+  } catch {
+    return 0;
+  }
+}
+
+// Accepts epoch milliseconds, an ISO date, or a relative form like "7d" or "12h".
+export function parseTime(value: string | number | undefined): number | undefined {
+  if (value === undefined || value === "") return undefined;
+  if (typeof value === "number") return value;
+  const relative = /^(\d+)\s*([hdw])$/i.exec(value.trim());
+  if (relative) {
+    const unit = { h: 3_600_000, d: 86_400_000, w: 604_800_000 }[relative[2].toLowerCase() as "h" | "d" | "w"];
+    return Date.now() - Number(relative[1]) * unit;
+  }
+  const parsed = /^\d{10,}$/.test(value.trim()) ? Number(value) : Date.parse(value);
+  return Number.isFinite(parsed) ? parsed : undefined;
+}
+
+function collectTerms(input: SearchInput): string[] {
+  const fromQuery = [...(input.query ?? "").matchAll(/"([^"]+)"|(\S+)/g)].map((m) => m[1] ?? m[2]);
+  return [...(input.terms ?? []), ...fromQuery]
+    .map((term) => String(term).trim())
+    .filter((term) => /[\p{L}\p{N}_]/u.test(term));
+}
+
+// Each term becomes an FTS5 phrase, so operators and punctuation in user input stay literal.
+// An identifier also matches its split words, because the index holds both forms.
+function buildMatch(terms: string[], includeAll: boolean): string {
+  const groups = terms.map((raw) => {
+    const prefix = raw.endsWith("*");
+    const term = prefix ? raw.slice(0, -1) : raw;
+    const phrase = (text: string, star = false) => `"${text.replaceAll('"', '""')}"${star ? "*" : ""}`;
+    const alternatives = [phrase(term, prefix)];
+    const words = prefix ? [] : identifierWords(term);
+    if (words.length) alternatives.push(phrase(words.join(" ")));
+    return alternatives.length > 1 ? `(${alternatives.join(" OR ")})` : alternatives[0];
+  });
+  return groups.join(includeAll ? " AND " : " OR ");
+}
+
+function makeSnippet(text: string, terms: string[]): string {
+  const flat = text.replace(/\s+/g, " ").trim();
+  const lower = flat.toLowerCase();
+  let at = -1;
+  for (const raw of terms) {
+    const term = raw.replace(/\*$/, "").toLowerCase();
+    // Stemming means "sessions" can match "session", so also try a shortened form.
+    for (const candidate of [term, term.slice(0, Math.max(4, term.length - 3))]) {
+      const found = candidate ? lower.indexOf(candidate) : -1;
+      if (found >= 0 && (at < 0 || found < at)) at = found;
+      if (found >= 0) break;
+    }
+  }
+  const start = Math.max(0, (at < 0 ? 0 : at) - Math.floor(SNIPPET_CHARS / 3));
+  const end = Math.min(flat.length, start + SNIPPET_CHARS);
+  return `${start > 0 ? "…" : ""}${flat.slice(start, end)}${end < flat.length ? "…" : ""}`;
+}
+
+function toStored(row: any): StoredMessage {
+  return { id: row.id, sessionId: row.session_id, seq: row.seq, role: row.role, ts: row.ts, text: row.text, tools: JSON.parse(row.tools || "[]") };
+}
+
+function escapeLike(text: string): string {
+  return text.replace(/[\\%_]/g, (char) => `\\${char}`);
+}
+
+function clamp(value: number, min: number, max: number): number {
+  return Math.min(max, Math.max(min, Math.floor(value)));
+}

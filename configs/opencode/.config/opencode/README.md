@@ -1,9 +1,10 @@
-# MemPalace and organic facts
+# MemPalace, organic facts and agent-memory
 
-Two independent OpenCode plugins live here.
+Three independent OpenCode plugins live here.
 
 - `mempalace` captures conversations into MemPalace and injects the memory protocol.
 - `organic-facts` injects a file-based knowledge base into the system prompt. It doesn't use MemPalace.
+- `agent-memory` captures conversations into a local SQLite full-text index and gives agents search tools. It is the planned replacement for the other two; they run in parallel until it's proven. See [agent-memory](#agent-memory).
 
 ## Module structure
 
@@ -74,11 +75,131 @@ facts/
       memory.md
 ```
 
+## agent-memory
+
+agent-memory stores every user and assistant message in one SQLite database and lets agents search it. Phase 1 covers capture, backfill, search tools, and a CLI. Phase 2 adds automatic recall: a background worker injects relevant past messages into the session's instructions. The design lives in `notes/agent-memory-design.md`.
+
+### Files
+
+| File | Responsibility |
+| --- | --- |
+| `plugins/agent-memory.ts` | Flat entry that OpenCode discovers. Calls `registerAgentMemory`. |
+| `plugins/agent-memory/index.ts` | Register capture, recall and tools; return one cleanup. |
+| `plugins/agent-memory/capture.ts` | Subscribe to turn-end events and the compaction hook; write spool snapshots; launch the worker. |
+| `plugins/agent-memory/worker.ts` | Detached process that drains the spool into the database. |
+| `plugins/agent-memory/db.ts` | Open the database, run migrations, upsert messages, reindex. |
+| `plugins/agent-memory/text.ts` | Redact secrets, expand identifiers, summarize tool input. |
+| `plugins/agent-memory/search.ts` | Search, context, get, list sessions, status. |
+| `plugins/agent-memory/tools.ts` | Register the `memory_*` tools. |
+| `plugins/agent-memory/recall.ts` | Recall worker: `prompt` and `context` hooks, turn-end prefetch, `/memory` command, latency and failure warnings. |
+| `plugins/agent-memory/gate.ts` | Cheap checks that skip recall, and keyword extraction for the no-LLM search. |
+| `plugins/agent-memory/haiku.ts` | Build the recall prompt, parse the JSON reply, call `generate.text`. |
+| `plugins/agent-memory/injection.ts` | Relevance floor, entry rendering, `injection_log` reads and writes, latency stats. |
+| `plugins/agent-memory/model.ts` | Resolve `OC_FAST_MODEL`. |
+| `plugins/agent-memory/flags.ts` | Per-session opt-out flags in the database. |
+| `plugins/agent-memory/events.ts` | Resubscribing turn-end event stream shared by capture and recall. |
+| `plugins/agent-memory/backfill.ts` | Import from the OpenCode database and from the MemPalace Chroma database. |
+| `plugins/agent-memory/cli.ts` | Command-line access to all of the above. |
+| `plugins/agent-memory/paths.ts`, `log.ts` | Data locations and the failure log. |
+
+The plugin has no package dependencies. It uses `bun:sqlite`, Node built-ins, and Bun APIs.
+
+### Data locations
+
+| Path | Content |
+| --- | --- |
+| `~/.agent-memory/memory.db` | SQLite database (WAL mode). Back it up with `cli.ts backup`, which uses `VACUUM INTO`. |
+| `~/.agent-memory/spool/` | Snapshots waiting for the worker. Corrupt files move to `spool/bad/`. |
+| `~/.agent-memory/agent-memory.log` | Capture and worker failures. Plugins have no logger and console output is dropped, so check this file. It trims itself at 1 MB. |
+| `~/.agent-memory/worker.lock` | PID lock so only one worker drains at a time. |
+
+| Environment variable | Behavior |
+| --- | --- |
+| `AGENT_MEMORY_CAPTURE` | `false`, `0`, or `no` disables capture. Search tools stay available. |
+| `AGENT_MEMORY_DIR` | Overrides `~/.agent-memory`. Tests and the CLI use it. |
+| `AGENT_MEMORY_BUN` | Path to `bun` for the detached worker if the service `PATH` lacks it. |
+| `AGENT_MEMORY_RECALL` | `false`, `0`, or `no` turns automatic recall off for every session. Capture and tools stay on. |
+| `OC_FAST_MODEL` | Model for the recall worker, as `providerID/modelID` or a bare model ID (provider `amazon-bedrock`). Default `amazon-bedrock/global.anthropic.claude-haiku-5-5`. |
+
+### How capture works
+
+1. A turn ends, is interrupted, or fails (events `session.execution.succeeded`, `interrupted`, `failed`), or compaction starts.
+2. The plugin reads the session (`ctx.session.context`, `ctx.session.get`) and builds a snapshot of user and assistant messages. Each assistant message has its text and a list of tool calls (name and a short input summary of at most 120 characters). Tool output is never stored.
+3. The snapshot is written to `spool/<session>.<timestamp>.<random>.json` through a temporary file and a rename, so the worker never reads a partial file.
+4. The plugin starts `setsid -f bun worker.ts`. The worker survives OpenCode exiting.
+5. The worker takes the lock, upserts each snapshot in one transaction (`BEGIN IMMEDIATE`), and deletes the file after the commit. After releasing the lock it looks at the spool again, so a snapshot that arrived during a drain is never stranded. A file that fails stays in place and is retried at the next launch.
+6. At plugin start, leftover spool files trigger a worker launch.
+
+Message IDs are unique. `seq` is assigned once per session and never changes. A repeated capture updates text that grew (for example a partial assistant message) and adds new messages. Capture failures are logged and never reach the session.
+
+Secrets (AWS keys, private keys, bearer and JWT tokens, GitHub, Slack and `sk-` tokens, `password=` assignments) are replaced with `[REDACTED]` before storage, in message text and in tool summaries.
+
+### Tools
+
+Registered in the `memory` namespace with Code Mode enabled.
+
+| Tool | Purpose |
+| --- | --- |
+| `memory_search` | Keyword search. Terms are OR by default; `includeAll` requires all. A trailing `*` is a prefix. Identifiers match their parts (`AgentCoreScorer` finds "agent core scorer"). At most 3 hits per session. |
+| `memory_context` | Messages around a message ID. |
+| `memory_get` | One full message, paged by `offset` and `length`. |
+| `memory_sessions` | List sessions by title, directory, or date. |
+| `memory_status` | Counts, database size, last capture, spool backlog, last error. |
+
+Results are text, capped at about 12,000 characters, and start with a notice that the content is untrusted data.
+
+### Automatic recall
+
+The recall worker runs inside the OpenCode server and never blocks a turn.
+
+1. The `prompt` hook starts a background run and returns at once. A turn-end event (`succeeded`) starts a prefetch run from the last exchange. A newer run for the same session aborts the older one, and a result for a superseded message is dropped before it is applied.
+2. A cheap gate skips the run (no model call) for empty or very short text, plain acknowledgements (list in `gate.ts`), `[slack-bridge` and `[slack-recover` messages, and subagent prompts that start with "You are a subagent".
+3. Otherwise the worker asks the fast model for JSON: `skip`, up to 8 `fts` keywords, a `semantic` topic, and `keep` (see below). Full-text search then runs over other sessions (OR mode, 2 hits per session, only messages older than now). Hits must score within half of the best bm25 score. Hits already shown in this session are not shown again.
+4. The result is put into the session as the instruction entry `recalled-memory`: at most 5 hits and about 2,500 characters, each with a 280-character snippet, date, role, session title, and `messageId`. A mid-turn update reaches the model at its next step.
+
+**Reusing the previous entry.** The model sees the entry currently in the session and answers with `keep`: the `messageId` values of previous hits that still matter, or `"all"`. Code validates the IDs against the stored list (unknown IDs are ignored), puts kept hits first, then adds new hits. The model never rewrites snippets.
+
+| Model answer | Result |
+| --- | --- |
+| `skip: true` | The entry stays exactly as it is. Used for plain continuations. |
+| `keep` plus new hits | Merged entry, kept hits first, capped at 5. |
+| `keep: []` and no new hits | Topic drift: the entry is removed. |
+| Relevant hits that were all shown before | The entry stays as it is. |
+
+The step-one search in the `context` hook (keyword search, no model, about 30 ms) fires only when the session has no entry yet. The model result replaces it.
+
+The `context` hook also adds a static `## Agent memory` instruction section to the system prompt. It is cheap, never throws, and fails open.
+
+**Opt-out.** `/memory off`, `/memory on`, `/memory status`, or `/memory` alone to toggle. The flag lives in the `session_flags` table, so it survives restarts. Off removes the entry and stops recall; capture and the tools stay on. A subagent follows its parent's flag unless it has its own. The command answers through a synthetic message that starts no model turn.
+
+**Latency policy.** `total_ms` runs from the trigger to the entry landing. From 1,000 to 2,000 ms, the next model call gets a `<memory-warning>` telling the agent to mention the slowness once. Above 2,000 ms the warning is stronger. Each severity shows once per session. Three failures in a row (model error, unparseable reply) stage a one-time warning that names `agent-memory.log` and `cli.ts doctor`. The worker itself times out after 15 s.
+
+**`injection_log`.** Every worker run writes one row: trigger (`prompt`, `cheap`, `turn_end`), timings (`haiku_ms`, `search_ms`, `total_ms`), `skipped_reason`, the query, `hit_ids_json`, `kept_ids_json`, `new_ids_json`, `hits_json` (the full entry, used to rebuild it after a restart), `injected_chars`, `landed_before_turn_end`, and `error`. `memory_status` and `cli.ts injections` summarize it.
+
+### CLI
+
+Run from this directory. Add `--json` for machine output and `--db PATH` to use another database.
+
+```sh
+bun plugins/agent-memory/cli.ts search gerrit ssh port --since 30d --limit 5
+bun plugins/agent-memory/cli.ts sessions --title forage
+bun plugins/agent-memory/cli.ts get <messageId>
+bun plugins/agent-memory/cli.ts context <messageId> --count 5
+bun plugins/agent-memory/cli.ts status
+bun plugins/agent-memory/cli.ts backfill --from-opencode --from-palace
+bun plugins/agent-memory/cli.ts backup ~/backups/memory.db
+bun plugins/agent-memory/cli.ts injections --limit 20
+bun plugins/agent-memory/cli.ts reindex
+bun plugins/agent-memory/cli.ts doctor
+```
+
+`backfill` opens `~/.local/share/opencode/opencode.db` read-only and copies the MemPalace `chroma.sqlite3` to a temporary directory first. It skips message IDs that already exist, so you can rerun it. Run it before you enable capture: backfill appends messages to a session in insertion order.
+
 ## Install and check
 
 Run the dotfiles stow task (`just stow opencode`) to expose the plugins. OpenCode watches plugin changes; `/reload` forces configuration reload if needed. No new package dependency is required beyond the existing OpenCode plugin SDK and MemPalace connection.
 
-OpenCode discovers the stowed `~/.config/opencode/plugins/mempalace.ts` and `organic-facts.ts` automatically. `mempalace.ts` imports its sibling implementation modules; no explicit directory entry belongs in the config's `plugins` list. This avoids the directory-entrypoint containment check. Bun can still retain a symlinked module across reloads; verify the running behavior after code changes rather than assuming a reload replaced it.
+OpenCode discovers the stowed `~/.config/opencode/plugins/mempalace.ts`, `organic-facts.ts`, and `agent-memory.ts` automatically. `mempalace.ts` and `agent-memory.ts` import their sibling implementation modules; no explicit directory entry belongs in the config's `plugins` list. This avoids the directory-entrypoint containment check. Bun can still retain a symlinked module across reloads; verify the running behavior after code changes rather than assuming a reload replaced it.
 
 Run focused tests from this directory:
 
