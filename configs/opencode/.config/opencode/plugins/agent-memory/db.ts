@@ -4,7 +4,7 @@ import { dirname } from "node:path";
 import { dbPath } from "./paths";
 import { expandIdentifiers, redact, type ToolRef } from "./text";
 
-export const SCHEMA_VERSION = 3;
+export const SCHEMA_VERSION = 4;
 
 export interface SessionInput {
   id: string;
@@ -51,7 +51,7 @@ export function schemaVersion(db: Database): number {
 }
 
 function migrate(db: Database) {
-  const migrations: Array<(db: Database) => void> = [migrateV1, migrateV2, migrateV3];
+  const migrations: Array<(db: Database) => void> = [migrateV1, migrateV2, migrateV3, migrateV4];
   // IMMEDIATE so two processes opening a fresh DB cannot both create the schema.
   db.transaction(() => {
     for (let version = schemaVersion(db); version < migrations.length; version++) {
@@ -136,6 +136,44 @@ function migrateV2(db: Database) {
 // Keep and new hit IDs record what each run carried over; hits_json is the full entry so a restart can rebuild it.
 function migrateV3(db: Database) {
   for (const column of ["kept_ids_json", "new_ids_json", "hits_json"]) db.run(`ALTER TABLE injection_log ADD COLUMN ${column} TEXT`);
+}
+
+// Derived index of the facts Markdown files; the files stay the source of truth, so these tables can be rebuilt.
+function migrateV4(db: Database) {
+  db.run(`
+    CREATE TABLE IF NOT EXISTS fact_files (
+      path TEXT PRIMARY KEY,
+      mtime REAL NOT NULL,
+      hash TEXT NOT NULL,
+      description TEXT
+    );
+    CREATE TABLE IF NOT EXISTS fact_chunks (
+      id INTEGER PRIMARY KEY,
+      path TEXT NOT NULL REFERENCES fact_files(path) ON DELETE CASCADE,
+      heading TEXT NOT NULL,
+      ord INTEGER NOT NULL,
+      text TEXT NOT NULL,
+      fts_text TEXT NOT NULL,
+      hash TEXT NOT NULL,
+      UNIQUE(path, ord)
+    );
+    CREATE VIRTUAL TABLE IF NOT EXISTS fact_chunks_fts USING fts5(
+      fts_text,
+      content='fact_chunks',
+      content_rowid='id',
+      tokenize="porter unicode61 tokenchars '_'"
+    );
+    CREATE TRIGGER IF NOT EXISTS fact_chunks_ai AFTER INSERT ON fact_chunks BEGIN
+      INSERT INTO fact_chunks_fts(rowid, fts_text) VALUES (new.id, new.fts_text);
+    END;
+    CREATE TRIGGER IF NOT EXISTS fact_chunks_ad AFTER DELETE ON fact_chunks BEGIN
+      INSERT INTO fact_chunks_fts(fact_chunks_fts, rowid, fts_text) VALUES ('delete', old.id, old.fts_text);
+    END;
+    CREATE TRIGGER IF NOT EXISTS fact_chunks_au AFTER UPDATE ON fact_chunks BEGIN
+      INSERT INTO fact_chunks_fts(fact_chunks_fts, rowid, fts_text) VALUES ('delete', old.id, old.fts_text);
+      INSERT INTO fact_chunks_fts(rowid, fts_text) VALUES (new.id, new.fts_text);
+    END;
+  `);
 }
 
 export function upsertSession(db: Database, session: SessionInput) {

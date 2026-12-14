@@ -99,10 +99,23 @@ agent-memory stores every user and assistant message in one SQLite database and 
 | `plugins/agent-memory/flags.ts` | Per-session opt-out flags in the database. |
 | `plugins/agent-memory/events.ts` | Resubscribing turn-end event stream shared by capture and recall. |
 | `plugins/agent-memory/backfill.ts` | Import from the OpenCode database and from the MemPalace Chroma database. |
+| `plugins/agent-memory/facts.ts` | Facts directory, front-matter parse, heading chunking, mtime+hash index sync, `searchFacts`. |
+| `plugins/agent-memory/facts-write.ts` | The one validated, atomic, locked and logged write path for facts. |
+| `plugins/agent-memory/facts-rules.ts` | `FACTS_RULES`, `agentInstructions()` and `renderCatalogue()`. |
+| `plugins/agent-memory/lock.ts` | Non-blocking and timeout `flock` helpers. |
 | `plugins/agent-memory/cli.ts` | Command-line access to all of the above. |
 | `plugins/agent-memory/paths.ts`, `log.ts` | Data locations and the failure log. |
 
 The plugin has no package dependencies. It uses `bun:sqlite`, Node built-ins, and Bun APIs.
+
+### Facts
+
+Facts are Markdown files; the SQLite tables `fact_files`, `fact_chunks` and `fact_chunks_fts` are a derived index (one chunk per heading section, at most about 1500 characters, rebuilt by mtime and hash, scanned at most every 2 s). The facts directory is `ORGANIC_FACTS_DIR` (absolute or `~/` path), otherwise `~/.agent-memory/facts/`.
+
+- `facts_search` searches the index. `facts_write` is the only write path: it needs a front-matter `description`, rejects text without a `[source: …, YYYY-MM-DD]` reference with an exact fix message, writes atomically under a lock, and updates the index at once. A repeated identical write is a no-op. `baseMtime` rejects a write to a file that changed since you read it.
+- Every write appends a JSON line to `~/.agent-memory/facts-writes.log` (time, session, actor, kind, path, mode, hashes, short before and after excerpts). Review it or use `git diff` in the facts repository.
+- Automatic recall also searches the facts index. Fact hits show as `fact: <path> › <heading>` and rank slightly above messages with an equal score.
+- `AGENT_MEMORY_FACTS=on` injects the facts catalogue and the new agent instructions. It's off by default while the `organic-facts` plugin still does that job. Don't enable both.
 
 ### Data locations
 
@@ -118,6 +131,8 @@ The plugin has no package dependencies. It uses `bun:sqlite`, Node built-ins, an
 | `AGENT_MEMORY_CAPTURE` | `false`, `0`, or `no` disables capture. Search tools stay available. |
 | `AGENT_MEMORY_DIR` | Overrides `~/.agent-memory`. Tests and the CLI use it. |
 | `AGENT_MEMORY_BUN` | Path to `bun` for the detached worker if the service `PATH` lacks it. |
+| `AGENT_MEMORY_FACTS` | `on` injects the facts catalogue and instructions. Default off. |
+| `ORGANIC_FACTS_DIR` | Facts directory. Default `~/.agent-memory/facts`. |
 | `AGENT_MEMORY_RECALL` | `false`, `0`, or `no` turns automatic recall off for every session. Capture and tools stay on. |
 | `OC_FAST_MODEL` | Model for the recall worker, as `providerID/modelID` or a bare model ID (provider `amazon-bedrock`). Default `amazon-bedrock/global.anthropic.claude-haiku-5-5`. |
 

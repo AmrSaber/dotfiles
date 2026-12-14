@@ -16,3 +16,13 @@ export function tryLock(path: string): (() => void) | undefined {
   }
   return () => closeSync(fd);
 }
+
+// Blocking variant for short critical sections: poll until the lock frees or the timeout passes.
+export async function lockWithTimeout(path: string, timeoutMs = 5000): Promise<(() => void) | undefined> {
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    const release = tryLock(path);
+    if (release || Date.now() >= deadline) return release;
+    await Bun.sleep(25);
+  }
+}

@@ -22,8 +22,8 @@ test("the plugin registers capture, recall and tools, and cleanup releases the h
   };
   expect(AgentMemory.id).toBe("agent-memory");
   const cleanup = await (AgentMemory as any).setup(ctx);
-  expect(toolNames).toHaveLength(5);
+  expect(toolNames).toHaveLength(7);
   await cleanup();
-  expect(disposed.sort()).toEqual(["added:memory", "command", "compaction", "context", "prompt", "tools"]);
+  expect(disposed.sort()).toEqual(["added:memory", "command", "compaction", "context", "context", "prompt", "tools"]);
   expect(aborted).toBe(true);
 });

@@ -1,5 +1,8 @@
 import type { Plugin } from "@opencode/plugin";
 import { registerCapture } from "./capture";
+import { factsDirectory, listFacts } from "./facts";
+import { agentInstructions, renderCatalogue } from "./facts-rules";
+import { logLine } from "./log";
 import { registerRecall } from "./recall";
 import { registerTools } from "./tools";
 
@@ -10,6 +13,8 @@ export async function registerAgentMemory(ctx: Plugin.Context): Promise<() => Pr
     cleanups.push(await registerRecall(ctx));
     const tools = await registerTools(ctx);
     cleanups.push(() => tools.dispose());
+    const facts = await ctx.session.hook("context", (event) => injectFacts(event.system));
+    cleanups.push(() => facts.dispose());
   } catch (error) {
     await Promise.allSettled(cleanups.map((stop) => stop()));
     throw error;
@@ -17,4 +22,16 @@ export async function registerAgentMemory(ctx: Plugin.Context): Promise<() => Pr
   return async () => {
     await Promise.all(cleanups.map((stop) => stop()));
   };
+}
+
+// Off unless AGENT_MEMORY_FACTS=on, so the existing organic-facts plugin keeps the job until cutover.
+export function injectFacts(system: Array<{ type: "text"; text: string }>) {
+  if (process.env.AGENT_MEMORY_FACTS?.trim().toLowerCase() !== "on") return;
+  try {
+    system.push({ type: "text", text: agentInstructions() });
+    const root = factsDirectory();
+    system.push({ type: "text", text: renderCatalogue(root, listFacts(root)) });
+  } catch (error) {
+    logLine("ERROR", `facts context failed: ${String(error)}`);
+  }
 }

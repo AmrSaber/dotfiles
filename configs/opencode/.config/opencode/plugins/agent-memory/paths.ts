@@ -10,3 +10,5 @@ export const dbPath = () => join(dataDir(), "memory.db");
 export const spoolDir = () => join(dataDir(), "spool");
 export const logPath = () => join(dataDir(), "agent-memory.log");
 export const lockPath = () => join(dataDir(), "worker.lock");
+export const factsLockPath = () => join(dataDir(), "locks", "facts-write.lock");
+export const factsWriteLogPath = () => join(dataDir(), "facts-writes.log");

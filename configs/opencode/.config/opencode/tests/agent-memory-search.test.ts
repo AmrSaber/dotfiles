@@ -117,7 +117,7 @@ test("listSessions filters by title, directory and dates and orders by recent ac
 
 test("status reports counts and handles missing spool and log", () => {
   const info = status(db);
-  expect(info).toMatchObject({ schemaVersion: 3, sessions: 2, messages: 7, spoolBacklog: 0, lastError: null, lastCaptureAt: null });
+  expect(info).toMatchObject({ schemaVersion: 4, sessions: 2, messages: 7, spoolBacklog: 0, lastError: null, lastCaptureAt: null });
   expect(info.dbBytes).toBeGreaterThan(0);
 });
 

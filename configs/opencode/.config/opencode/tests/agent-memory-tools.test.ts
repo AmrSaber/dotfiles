@@ -15,12 +15,12 @@ function collect() {
   return { ctx, added, namespaces };
 }
 
-test("registers the memory namespace and five code-mode tools with JSON-schema inputs", async () => {
+test("registers the memory namespace and seven code-mode tools with JSON-schema inputs", async () => {
   const { ctx, added, namespaces } = collect();
   await registerTools(ctx as any);
   expect(namespaces).toHaveLength(1);
   expect(namespaces[0].name).toBe("memory");
-  expect(added.map((t) => t.name)).toEqual(["memory_search", "memory_context", "memory_get", "memory_sessions", "memory_status"]);
+  expect(added.map((t) => t.name)).toEqual(["memory_search", "memory_context", "memory_get", "memory_sessions", "memory_status", "facts_search", "facts_write"]);
   for (const tool of added) {
     expect(tool.options).toEqual({ namespace: "memory", codemode: true });
     expect(tool.input.type).toBe("object");

@@ -8,6 +8,8 @@ import { buildPrompt, parseRecallJson } from "../plugins/agent-memory/haiku";
 import { latencyStats, recentRuns, renderBlock, selectHits, type StoredHit } from "../plugins/agent-memory/injection";
 import { resolveFastModel } from "../plugins/agent-memory/model";
 import { registerRecall, validKept } from "../plugins/agent-memory/recall";
+import { factHitsAsHits } from "../plugins/agent-memory/facts";
+import { writeFact } from "../plugins/agent-memory/facts-write";
 import { useScratchDir } from "./agent-memory-helpers";
 
 const scratch = useScratchDir();
@@ -108,14 +110,14 @@ test("kept ids are validated against the stored list: unknown ids are ignored an
 
 // ---- schema ----------------------------------------------------------------------------------
 
-test("v1 and v2 databases migrate to v3 idempotently and keep their data", () => {
+test("v1 and v2 databases migrate to v4 idempotently and keep their data", () => {
   const db = openDb();
   upsertMessages(db, { id: "s1", title: "Old" }, [{ id: "m1", role: "user", ts: 1, text: "keep me" }]);
   db.run("DROP TABLE injection_log; DROP TABLE session_flags");
   db.query("UPDATE meta SET value='1' WHERE key='schema_version'").run();
   db.close();
   const migrated = openDb();
-  expect(schemaVersion(migrated)).toBe(3);
+  expect(schemaVersion(migrated)).toBe(4);
   expect((migrated.query("SELECT COUNT(*) AS n FROM messages").get() as any).n).toBe(1);
   expect(migrated.query("SELECT COUNT(*) AS n FROM injection_log").get()).toEqual({ n: 0 });
   migrated.close();
@@ -128,10 +130,10 @@ test("v1 and v2 databases migrate to v3 idempotently and keep their data", () =>
   v2.query("UPDATE meta SET value='2' WHERE key='schema_version'").run();
   v2.close();
   const upgraded = openDb();
-  expect(schemaVersion(upgraded)).toBe(3);
+  expect(schemaVersion(upgraded)).toBe(4);
   expect(upgraded.query("SELECT kept_ids_json, hits_json FROM injection_log").get()).toEqual({ kept_ids_json: null, hits_json: null });
   upgraded.close();
-  expect(schemaVersion(openDb())).toBe(3);
+  expect(schemaVersion(openDb())).toBe(4);
 });
 
 // ---- the worker, end to end with a fake context ----------------------------------------------
@@ -276,6 +278,37 @@ test("a prompt triggers Haiku, searches other sessions only, puts one entry and 
   expect(JSON.parse(row.new_ids_json!)).toContain("p2");
   expect(JSON.parse(row.kept_ids_json!)).toEqual([]);
   expect(JSON.parse(row.query_json!).fts).toEqual(["gerrit", "ssh", "29418"]);
+});
+
+test("fact hits merge into recall: formatted by path and heading, ranked with messages, logged with fact ids", async () => {
+  seedPast();
+  const written = await writeFact({
+    root: process.env.ORGANIC_FACTS_DIR!, actor: "agent", path: "Ring/gerrit.md", mode: "create",
+    content: "---\ndescription: connect to Gerrit\n---\n\n# SSH port\n\nGerrit ssh port 29418 is firewalled; use the HTTP remote. [source: test, 2026-12-14]\n",
+  });
+  expect(written.ok).toBe(true);
+  const ctx = fakeContext();
+  ctx.replies.push(gerritReply);
+  await start(ctx);
+  ctx.prompt("ses_now", "msg_1", "why is the gerrit ssh port blocked again?");
+  await waitFor(() => ctx.puts.length >= 1);
+  await waitRows(1);
+  const value: string = ctx.puts.at(-1).value;
+  expect(value).toContain("fact: Ring/gerrit.md › SSH port");
+  expect(value).toContain("29418");
+  expect(value.length).toBeLessThanOrEqual(2500);
+  const [row] = workerRows();
+  expect(JSON.parse(row.hit_ids_json!)).toContain("fact:Ring/gerrit.md#0");
+  expect(JSON.parse(row.hits_json!).find((h: any) => h.messageId.startsWith("fact:")).fact).toEqual({ path: "Ring/gerrit.md", heading: "SSH port" });
+});
+
+test("a fact outscores an equal message in recall ranking and renders without a messageId", () => {
+  const [factHit] = factHitsAsHits([{ path: "a.md", heading: "H", ord: 0, snippet: "s", score: -6, mtime: 1 }]);
+  expect(factHit.score).toBeLessThan(-6);
+  expect(selectHits([hit("m1", -6), factHit]).map((h) => h.messageId)).toEqual(["fact:a.md#0", "m1"]);
+  const { block } = renderBlock([{ messageId: "fact:a.md#0", sessionId: "", ts: 0, role: "fact", title: "H", snippet: "text", fact: { path: "a.md", heading: "H" } }]);
+  expect(block).toContain("fact: a.md › H\ntext");
+  expect(block).not.toContain("messageId=fact");
 });
 
 test("the current session is excluded from recall", async () => {

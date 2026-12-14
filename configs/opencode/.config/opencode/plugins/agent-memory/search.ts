@@ -28,6 +28,8 @@ export interface Hit {
   role: string;
   snippet: string;
   score: number;
+  // Set for a hit from the facts index; messageId is then `fact:<path>#<ord>`.
+  fact?: { path: string; heading: string };
 }
 
 export interface StoredMessage {
@@ -181,7 +183,7 @@ export function parseTime(value: string | number | undefined): number | undefine
   return Number.isFinite(parsed) ? parsed : undefined;
 }
 
-function collectTerms(input: SearchInput): string[] {
+export function collectTerms(input: SearchInput): string[] {
   const fromQuery = [...(input.query ?? "").matchAll(/"([^"]+)"|(\S+)/g)].map((m) => m[1] ?? m[2]);
   return [...(input.terms ?? []), ...fromQuery]
     .map((term) => String(term).trim())
@@ -190,7 +192,7 @@ function collectTerms(input: SearchInput): string[] {
 
 // Each term becomes an FTS5 phrase, so operators and punctuation in user input stay literal.
 // An identifier also matches its split words, because the index holds both forms.
-function buildMatch(terms: string[], includeAll: boolean): string {
+export function buildMatch(terms: string[], includeAll: boolean): string {
   const groups = terms.map((raw) => {
     const prefix = raw.endsWith("*");
     const term = prefix ? raw.slice(0, -1) : raw;
@@ -203,7 +205,7 @@ function buildMatch(terms: string[], includeAll: boolean): string {
   return groups.join(includeAll ? " AND " : " OR ");
 }
 
-function makeSnippet(text: string, terms: string[]): string {
+export function makeSnippet(text: string, terms: string[]): string {
   const flat = text.replace(/\s+/g, " ").trim();
   const lower = flat.toLowerCase();
   let at = -1;

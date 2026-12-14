@@ -3,6 +3,7 @@ import type { Database } from "bun:sqlite";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { dbExists, openDb } from "./db";
+import { factHitsAsHits, searchFacts, syncFacts } from "./facts";
 import { isDisabled, subscribeTurnEnds } from "./events";
 import { readFlag, writeFlag } from "./flags";
 import { cheapTerms, gateReason, RECALL_KEY, stripSlackPrefix } from "./gate";
@@ -219,7 +220,8 @@ export async function registerRecall(ctx: Plugin.Context, options: RecallOptions
     let candidates = 0;
     if (query.fts.length) {
       const searchStart = now();
-      const hits = search(reader(), { terms: query.fts, excludeSession: sessionID, perSessionCap: 2, before: Date.now(), limit: CANDIDATES });
+      const hits = [...search(reader(), { terms: query.fts, excludeSession: sessionID, perSessionCap: 2, before: Date.now(), limit: CANDIDATES }), ...factCandidates(query.fts)]
+        .sort((a, b) => a.score - b.score).slice(0, CANDIDATES);
       searchMs = now() - searchStart;
       if (isStale(state, job)) return { haikuMs, searchMs, query, skippedReason: "superseded" };
       const taken = new Set([...shownIds(reader(), sessionID), ...kept.map((hit) => hit.messageId)]);
@@ -230,6 +232,17 @@ export async function registerRecall(ctx: Plugin.Context, options: RecallOptions
     // Relevant hits that were all shown before are not topic drift, so the entry stays as it is.
     if (!kept.length && !fresh.length && candidates) return { haikuMs, searchMs, query, skippedReason: "already_shown" };
     return merge(sessionID, state, job, kept, fresh, { haikuMs, searchMs, query });
+  }
+
+  // The facts index follows the files, so sync first; syncing is throttled and a failure only loses fact hits.
+  function factCandidates(terms: string[]) {
+    try {
+      syncFacts(writer());
+      return factHitsAsHits(searchFacts(reader(), { terms, limit: CANDIDATES }));
+    } catch (error) {
+      logLine("ERROR", `recall: facts search failed: ${String(error)}`);
+      return [];
+    }
   }
 
   // Kept hits first, so the cap drops new hits before old ones.
