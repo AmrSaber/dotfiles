@@ -141,7 +141,9 @@ async function runIteration(db: Database, deps: DistillDeps, sessionID: string, 
   try {
     await deps.capture?.(sessionID);
   } catch (error) {
-    logLine("ERROR", `distill: capture of ${sessionID} failed: ${String(error)}`);
+    // A deleted session has nothing new to capture; the messages already stored are still distilled.
+    const gone = /NotFound/i.test(String((error as any)?._tag ?? (error as any)?.name ?? error));
+    logLine(gone ? "INFO" : "ERROR", `distill: capture of ${sessionID} failed: ${String(error)}`);
   }
   const state = options.dryRun ? (getState(db, sessionID) ?? { lastSeq: 0, status: null, nextTryAt: null }) : ensureState(db, sessionID);
   if (!options.force && !options.dryRun) {
