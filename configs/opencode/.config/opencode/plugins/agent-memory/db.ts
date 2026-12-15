@@ -32,14 +32,28 @@ export function openDb(path = dbPath(), options: { readonly?: boolean } = {}): D
   }
   mkdirSync(dirname(path), { recursive: true });
   const db = new Database(path, { create: true });
-  db.run("PRAGMA journal_mode = WAL");
   db.run("PRAGMA busy_timeout = 5000");
+  enableWal(db);
   db.run("PRAGMA synchronous = NORMAL");
   db.run("PRAGMA foreign_keys = ON");
   migrate(db);
   // Runs on every open until the old log tables are gone, so rows an older process still wrote there get copied.
   moveLogsToOps(db, join(dirname(path), "ops.db"));
   return db;
+}
+
+// Two processes opening a database whose WAL was just removed race in WAL recovery, and SQLite then answers BUSY at once
+// instead of waiting for busy_timeout.
+function enableWal(db: Database) {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      db.run("PRAGMA journal_mode = WAL");
+      return;
+    } catch (error) {
+      if (attempt >= 40 || !/SQLITE_BUSY|locked/i.test(String(error))) throw error;
+      Bun.sleepSync(25);
+    }
+  }
 }
 
 export function dbExists(path = dbPath()): boolean {

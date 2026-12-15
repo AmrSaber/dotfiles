@@ -1,6 +1,6 @@
 import type { Plugin } from "@opencode/plugin";
 import { registerCapture } from "./capture";
-import { registerDistill } from "./distill";
+import { registerDistill } from "./distill-triggers";
 import { factsDirectory, listFacts } from "./facts";
 import { agentInstructions, renderCatalogue } from "./facts-rules";
 import { logLine } from "./log";
