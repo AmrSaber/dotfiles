@@ -25,10 +25,10 @@ export interface PreviousHit {
 const INSTRUCTIONS =
   "You are a memory-recall worker for an AI coding agent. The user just sent a message. " +
   "Decide whether past conversations (other sessions) could contain context that helps, and write search queries for a memory index. " +
-  "Reply ONLY compact JSON, no prose: {skip:bool, fts:[up to 6 keywords or short exact phrases likely to appear verbatim in relevant past messages: " +
-  "project names, identifiers, filenames, rare terms, likely synonyms], keep:[messageIds of previous hits still relevant]}. " +
-  "skip=true if the message is a plain acknowledgement/continuation needing no new lookup: the current recalled context then stays exactly as it is. " +
-  "If the topic changed and nothing previous applies, use keep:[] and write new queries.";
+  'Reply ONLY strict JSON with double-quoted keys, no prose: {"skip":false,"fts":["up to 6 keywords or short exact phrases likely to appear verbatim in relevant past messages: ' +
+  'project names, identifiers, filenames, rare terms, likely synonyms"],"keep":["messageIds of previous hits still relevant"]}. ' +
+  'Use "skip":true if the message is a plain acknowledgement or continuation needing no new lookup: the current recalled context then stays exactly as it is. ' +
+  'If the topic changed and nothing previous applies, use "keep":[] and write new queries.';
 
 const PREVIOUS_RULES =
   "PREVIOUS RECALLED CONTEXT (currently in the agent's instructions):\n{previous}\n" +
@@ -56,13 +56,22 @@ export function buildPrompt(history: HistoryMessage[], message: string, previous
   ].filter(Boolean).join("\n\n");
 }
 
+// Models sometimes echo a schema written without quotes ({skip:true}); accept bare keys but nothing else loose.
+function parseLooseJson(text: string): any {
+  try {
+    return JSON.parse(text);
+  } catch {
+    return JSON.parse(text.replace(/([{,]\s*)([A-Za-z_][A-Za-z0-9_]*)\s*:/g, '$1"$2":'));
+  }
+}
+
 // Models wrap JSON in fences or prose, so parse the outermost braces.
 export function parseRecallJson(text: string): RecallQuery | undefined {
   const start = text.indexOf("{");
   const end = text.lastIndexOf("}");
   if (start < 0 || end <= start) return undefined;
   try {
-    const value = JSON.parse(text.slice(start, end + 1));
+    const value = parseLooseJson(text.slice(start, end + 1));
     if (!value || typeof value !== "object") return undefined;
     const fts = (Array.isArray(value.fts) ? value.fts : [])
       .filter((term: unknown): term is string => typeof term === "string")
@@ -81,10 +90,28 @@ export function parseRecallJson(text: string): RecallQuery | undefined {
 
 // The client returns `{ text }`; accept `{ data: { text } }` too in case a layer wraps it.
 export async function generateText(ctx: Plugin.Context, model: ModelRef, prompt: string, signal: AbortSignal): Promise<string> {
-  const result: any = await (ctx as any).experimental.generate.text({ model, prompt }, { signal });
+  const result: any = await generateWithSettle(ctx, model, prompt, signal);
   const text = result?.data?.text ?? result?.text;
   if (typeof text !== "string") throw new Error("generate.text returned no text");
   return text;
+}
+
+// A location's providers load lazily, so the first call after a restart can see no models yet.
+// Wait for the model list to settle once instead of spending a retry attempt on a startup race.
+async function generateWithSettle(ctx: Plugin.Context, model: ModelRef, prompt: string, signal: AbortSignal): Promise<any> {
+  const call = () => (ctx as any).experimental.generate.text({ model, prompt }, { signal });
+  try {
+    return await call();
+  } catch (error) {
+    if (!/Model not found/i.test(String((error as any)?.message ?? error))) throw error;
+    for (let i = 0; i < 10 && !signal.aborted; i++) {
+      await new Promise((resolve) => setTimeout(resolve, 1000));
+      const models: any = await (ctx as any).model.list().catch(() => []);
+      const list = Array.isArray(models) ? models : (models?.data ?? []);
+      if (list.some((m: any) => (m.id ?? m.modelID) === model.id)) return call();
+    }
+    throw error;
+  }
 }
 
 function clip(text: string, max: number): string {

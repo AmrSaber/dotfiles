@@ -749,3 +749,22 @@ test("memory_status shows recall health", async () => {
   const out = (await added.find((t) => t.name === "memory_status").execute({}, {})).content as string;
   expect(out).toContain("recall: enabled");
 });
+
+test("a recall reply with bare keys is accepted, and the prompt asks for quoted keys", () => {
+  expect(parseRecallJson("{skip:true, fts:[], keep:[]}")).toEqual({ skip: true, fts: [], semantic: "", keep: [] });
+  expect(parseRecallJson('{skip:false, fts:["a b"], keep:"all"}')?.fts).toEqual(["a b"]);
+  expect(buildPrompt([], "hello there world")).toContain('"skip"');
+});
+
+test("generateText waits for the model list when the first call sees no models", async () => {
+  const { generateText } = await import("../plugins/agent-memory/haiku");
+  let calls = 0;
+  const ctx: any = {
+    experimental: { generate: { text: async () => { if (++calls === 1) throw new Error("Model not found: amazon-bedrock/m1"); return { data: { text: "ok" } }; } } },
+    model: { list: async () => [{ id: "m1" }] },
+  };
+  expect(await generateText(ctx, { providerID: "amazon-bedrock", id: "m1" }, "hi", new AbortController().signal)).toBe("ok");
+  expect(calls).toBe(2);
+  const other: any = { experimental: { generate: { text: async () => { throw new Error("boom"); } } }, model: { list: async () => [] } };
+  await expect(generateText(other, { providerID: "p", id: "m" }, "hi", new AbortController().signal)).rejects.toThrow("boom");
+});
