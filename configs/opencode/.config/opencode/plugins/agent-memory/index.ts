@@ -27,9 +27,9 @@ export async function registerAgentMemory(ctx: Plugin.Context): Promise<() => Pr
   };
 }
 
-// Off unless AGENT_MEMORY_FACTS=on, so the existing organic-facts plugin keeps the job until cutover.
+// On by default; AGENT_MEMORY_FACTS=off|0|no turns it off. This replaces the organic-facts plugin.
 export function injectFacts(system: Array<{ type: "text"; text: string }>) {
-  if (process.env.AGENT_MEMORY_FACTS?.trim().toLowerCase() !== "on") return;
+  if (["off", "0", "no", "false"].includes(process.env.AGENT_MEMORY_FACTS?.trim().toLowerCase() ?? "")) return;
   try {
     system.push({ type: "text", text: agentInstructions() });
     const root = factsDirectory();

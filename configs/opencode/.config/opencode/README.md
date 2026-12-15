@@ -1,81 +1,16 @@
-# MemPalace, organic facts and agent-memory
+# agent-memory
 
-Three independent OpenCode plugins live here.
+`agent-memory` is the OpenCode plugin that gives agents long-term memory. It replaced the MemPalace and organic-facts plugins.
 
-- `mempalace` captures conversations into MemPalace and injects the memory protocol.
-- `organic-facts` injects a file-based knowledge base into the system prompt. It doesn't use MemPalace.
-- `agent-memory` captures conversations into a local SQLite full-text index and gives agents search tools. It is the planned replacement for the other two; they run in parallel until it's proven. See [agent-memory](#agent-memory).
+- It captures every user and assistant message, with the names of the tools called and never their output, into one SQLite database at `~/.agent-memory/memory.db`.
+- It searches that database with FTS5, through tools and a CLI.
+- A background recall worker injects relevant past messages, episodes and facts into the running session.
+- A background distiller writes episodes and, under strict rules, facts.
+- Facts are Markdown files that you can read and edit by hand. They live in `ORGANIC_FACTS_DIR`, or `~/.agent-memory/facts/` when the variable is unset.
 
-## Module structure
+The design, the measurements behind it, and the decisions are in `notes/agent-memory-design.md`.
 
-| File | Responsibility |
-| --- | --- |
-| `plugins/mempalace.ts` | Register the MemPalace integration and clean it up. |
-| `plugins/mempalace/conversations.ts` | Capture transcripts when a turn ends, is interrupted, or fails, and before compaction; resubscribe if the event stream drops; prune old transcript files. |
-| `plugins/mempalace/memory-context.ts` | Inject the memory protocol and repair alerts. |
-| `plugins/mempalace/mempalace-sweep.sh` | Coalesce detached sweeps and preserve repair/recovery safeguards. |
-| `plugins/organic-facts.ts` | Inject the organic-facts instructions and the file catalogue. |
-
-Implementation modules and the sweeper live under `plugins/mempalace/`. That directory has no separate entrypoint or package manifest.
-
-## Capture conversations
-
-Capture writes full user/assistant text to `~/.mempalace/opencode-sessions/<session-id>.jsonl`. MemPalace sweep deduplicates messages, so repeated captures add only new content. A detached, coalesced sweeper continues after session shutdown. Pruning removes old transcript files, not archived palace content.
-
-| Environment variable | Behavior |
-| --- | --- |
-| `MEMPALACE_HOOKS_AUTO_SAVE` | `false`, `0`, or `no` disables capture without disabling memory guidance. |
-| `MEMPALACE_SESSION_TTL_DAYS` | Defaults to 7. Set 0 to retain transcripts indefinitely. The active session is never pruned. |
-
-The sweeper keeps its dirty-marker handoff, writer lock, bounded log, and segment-divergence repair. If repair fails, capture still writes transcripts but skips indexing. The context hook reports the halt. Capture failures remain best-effort.
-
-The event stream is volatile. If it ends or fails, capture resubscribes with a backoff (1 second, doubling to 60 seconds) and appends the reason to `~/.mempalace/opencode-sessions/capture.log`. Plugins have no logger, and console output is dropped, so check that file when transcripts stop appearing.
-
-## Forbidden MemPalace MCP tools
-
-MemPalace loads through mcp-gateway, which doesn't filter tools. The injected memory protocol tells agents never to call two groups.
-
-- **Locking tools.** The MemPalace MCP server takes an exclusive palace lock on its first non-exempt write and keeps it until the server exits. Every sweep after that fails with "palace is held by PID ...". The tools are the drawer writes, updates and deletes, `mempalace_checkpoint`, `mempalace_diary_write`, `mempalace_mine`, `mempalace_sync`, and the tunnel and hallway writes.
-- **Knowledge graph.** Every `mempalace_kg_*` tool. Durable knowledge lives in [organic facts](#organic-facts) instead.
-
-When a task needs one of these, agents discuss a lock-free alternative with you. Add one the way conversation capture works: run short-lived `mempalace` commands under the sweeper's lock.
-
-## Organic facts
-
-Organic facts are Markdown files that hold knowledge an agent would otherwise rediscover: user preferences, project and tool knowledge, and findings from research. They work like skills: the plugin injects one entry per file, and the agent reads a file when it might help.
-
-| Setting | Behavior |
-| --- | --- |
-| `ORGANIC_FACTS_DIR` | Absolute or `~/` path of the facts directory. Defaults to `~/.organic-facts`. |
-
-Make the variable available to the OpenCode service process. Changing a shell file doesn't change an already-running process's environment.
-
-Each model request gets two extra system parts:
-
-1. **Instructions.** Static text that tells the agent how to read, write, group, and cite facts.
-2. **Catalogue.** An `<organic-facts>` block with one line per Markdown file: the full path and the `description` from its front-matter. The plugin rescans the directory on every request, so new files appear immediately. A file without a description is listed with a hint to add one. An empty directory produces a placeholder that asks the agent to populate it.
-
-Conventions the instructions enforce:
-
-- Each file is a nearly self-contained reference. If an agent has to search or ask for context a file should have held, it updates that file.
-- Group facts. Add a new file only when nothing existing fits. Directories represent topics and subtopics.
-- Front-matter `description` says when the file is relevant and contains no facts.
-- Every information block carries a `[source: ... — YYYY-MM-DD]` citation.
-
-Keep private knowledge outside this public repository. Hidden entries, non-Markdown files, and symlinked directories are ignored.
-
-```text
-facts/
-  Projects/
-    Atlas/
-      architecture.md
-      ownership.md
-  Tools/
-    Editor/
-      memory.md
-```
-
-## agent-memory
+## What it does
 
 agent-memory stores every user and assistant message in one SQLite database and lets agents search it. Phase 1 covers capture, backfill, search tools, and a CLI. Phase 2 adds automatic recall: a background worker injects relevant past messages into the session's instructions. Phase 3 adds the distiller, which turns finished turns into searchable episodes and validated facts. The design lives in `notes/agent-memory-design.md`.
 
@@ -119,7 +54,7 @@ Facts are Markdown files and are searched directly, with no database index. Each
 - `facts_search` greps the files. `facts_write` is the only write path: it needs a front-matter `description`, rejects text without a `[source: …, YYYY-MM-DD]` reference with an exact fix message, writes atomically under a lock. A repeated identical write is a no-op. `baseMtime` rejects a write to a file that changed since you read it.
 - Every write appends a JSON line to `~/.agent-memory/facts-writes.log` (time, session, actor, kind, path, mode, hashes, short before and after excerpts). Review it or use `git diff` in the facts repository.
 - Automatic recall also searches the facts. Fact hits show as `fact: <path> › <heading>`; their scores are rescaled onto the bm25 scale so they rank slightly above messages with an equal score and below episodes.
-- `AGENT_MEMORY_FACTS=on` injects the facts catalogue and the new agent instructions. It's off by default while the `organic-facts` plugin still does that job. Don't enable both.
+- Facts catalogue and instructions are injected by default. `AGENT_MEMORY_FACTS=off` (or `0`, `no`) stops it. This replaced the `organic-facts` plugin.
 
 ### Distiller
 
@@ -157,7 +92,7 @@ Tables: `distill_state` (watermark, dirty flag, status, attempts, next try), `ep
 | `AGENT_MEMORY_CAPTURE` | `false`, `0`, or `no` disables capture. Search tools stay available. |
 | `AGENT_MEMORY_DIR` | Overrides `~/.agent-memory`. Tests and the CLI use it. |
 | `AGENT_MEMORY_BUN` | Path to `bun` for the detached worker if the service `PATH` lacks it. |
-| `AGENT_MEMORY_FACTS` | `on` injects the facts catalogue and instructions. Default off. |
+| `AGENT_MEMORY_FACTS` | `off`, `0` or `no` stops the facts catalogue and instructions from being injected. On by default. |
 | `ORGANIC_FACTS_DIR` | Facts directory. Default `~/.agent-memory/facts`. |
 | `AGENT_MEMORY_RECALL` | `false`, `0`, or `no` turns automatic recall off for every session. Capture and tools stay on. |
 | `AGENT_MEMORY_DISTILL` | `false`, `0`, or `no` turns the distiller off. |
@@ -247,7 +182,7 @@ bun plugins/agent-memory/cli.ts doctor
 
 Run the dotfiles stow task (`just stow opencode`) to expose the plugins. OpenCode watches plugin changes; `/reload` forces configuration reload if needed. No new package dependency is required beyond the existing OpenCode plugin SDK and MemPalace connection.
 
-OpenCode discovers the stowed `~/.config/opencode/plugins/mempalace.ts`, `organic-facts.ts`, and `agent-memory.ts` automatically. `mempalace.ts` and `agent-memory.ts` import their sibling implementation modules; no explicit directory entry belongs in the config's `plugins` list. This avoids the directory-entrypoint containment check. Bun can still retain a symlinked module across reloads; verify the running behavior after code changes rather than assuming a reload replaced it.
+OpenCode discovers the stowed `~/.config/opencode/plugins/agent-memory.ts` automatically. `agent-memory.ts` imports their sibling implementation modules; no explicit directory entry belongs in the config's `plugins` list. This avoids the directory-entrypoint containment check. Bun can still retain a symlinked module across reloads; verify the running behavior after code changes rather than assuming a reload replaced it.
 
 Run focused tests from this directory:
 

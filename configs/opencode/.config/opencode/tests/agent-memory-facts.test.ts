@@ -303,15 +303,15 @@ test("facts_search finds files that were edited on disk and facts_write goes thr
   expect(JSON.parse(readFileSync(factsWriteLogPath(), "utf8").trim().split("\n").at(-1)!).sessionId).toBe("ses_9");
 });
 
-test("the catalogue and instructions are injected only when AGENT_MEMORY_FACTS=on", () => {
+test("the catalogue and instructions are injected by default and not when AGENT_MEMORY_FACTS=off", () => {
   put("A/one.md", doc("do one", "x"));
   const saved = process.env.AGENT_MEMORY_FACTS;
   try {
-    delete process.env.AGENT_MEMORY_FACTS;
+    process.env.AGENT_MEMORY_FACTS = "off";
     const off: any[] = [];
     injectFacts(off);
     expect(off).toEqual([]);
-    process.env.AGENT_MEMORY_FACTS = "on";
+    delete process.env.AGENT_MEMORY_FACTS;
     const on: any[] = [];
     injectFacts(on);
     expect(on).toHaveLength(2);

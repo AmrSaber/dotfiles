@@ -71,11 +71,6 @@ if ! command -v bin &>/dev/null; then
   fi
 fi
 
-# Install mempalace (memory palace for the opencode plugin) if not installed
-if ! command -v mempalace &>/dev/null; then
-  bash "$SCRIPTS_DIR/install-mempalace.sh"
-fi
-
 # Install oh-my-zsh if not installed
 if [[ ! -d "$ZSH" ]]; then
   curl -fsSL https://raw.githubusercontent.com/ohmyzsh/ohmyzsh/master/tools/install.sh | KEEP_ZSHRC=yes RUNZSH=no CHSH=yes sh
