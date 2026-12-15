@@ -11,7 +11,7 @@ import { readFlag, writeFlag } from "./flags";
 import { cheapTerms, gateReason, RECALL_KEY, stripSlackPrefix } from "./gate";
 import { buildPrompt, generateText, parseRecallJson, type HistoryMessage, type PreviousHit, type RecallQuery } from "./haiku";
 import {
-  insertRun, lastEntryHits, MAX_HITS, recallEnabled, renderBlock, selectHits, shownIds, toStored,
+  dedupeByText, insertRun, lastEntryHits, MAX_HITS, recallEnabled, renderBlock, selectHits, shownIds, toStored,
   type RunRecord, type StoredHit,
 } from "./injection";
 import { logLine } from "./log";
@@ -223,14 +223,14 @@ export async function registerRecall(ctx: Plugin.Context, options: RecallOptions
     let candidates = 0;
     if (query.fts.length) {
       const searchStart = now();
-      const messageHits = search(reader(), { terms: query.fts, excludeSession: sessionID, perSessionCap: 2, before: Date.now(), limit: CANDIDATES });
-      const episodeHits = alignEpisodeScores(messageHits, searchEpisodes(reader(), { terms: query.fts, excludeSession: sessionID, before: Date.now(), limit: CANDIDATES }));
+      const messageHits = search(reader(), { terms: query.fts, excludeSession: sessionID, perSessionCap: 2, before: Date.now(), limit: CANDIDATES, recallOnly: true });
+      const episodeHits = alignEpisodeScores(messageHits, searchEpisodes(reader(), { terms: query.fts, excludeSession: sessionID, before: Date.now(), limit: CANDIDATES, recallOnly: true }));
       const hits = [...messageHits, ...episodeHits, ...factCandidates(query.fts, messageHits, episodeHits)]
         .sort((a, b) => a.score - b.score).slice(0, CANDIDATES);
       searchMs = now() - searchStart;
       if (isStale(state, job)) return { haikuMs, searchMs, query, skippedReason: "superseded" };
       const taken = new Set([...shownIds(opsHandle(), sessionID), ...kept.map((hit) => hit.messageId)]);
-      const relevant = selectHits(hits);
+      const relevant = dedupeByText(selectHits(hits));
       candidates = relevant.length;
       fresh = relevant.filter((hit) => !taken.has(hit.messageId)).map(toStored);
     }
@@ -337,9 +337,9 @@ export async function registerRecall(ctx: Plugin.Context, options: RecallOptions
     if (!terms.length || !db) return;
 
     const started = performance.now();
-    const hits = search(db, { terms, excludeSession: event.sessionID, perSessionCap: 2, before: Date.now(), limit: CANDIDATES });
+    const hits = search(db, { terms, excludeSession: event.sessionID, perSessionCap: 2, before: Date.now(), limit: CANDIDATES, recallOnly: true });
     const taken = shownIds(opsHandle(), event.sessionID);
-    const chosen = selectHits(hits).filter((hit) => !taken.has(hit.messageId)).slice(0, CHEAP_HITS).map(toStored);
+    const chosen = dedupeByText(selectHits(hits)).filter((hit) => !taken.has(hit.messageId)).slice(0, CHEAP_HITS).map(toStored);
     const searchMs = Math.round(performance.now() - started);
     if (!chosen.length) return;
 

@@ -6,7 +6,8 @@ import { openOpsDb } from "../plugins/agent-memory/ops-db";
 import { openDb, schemaVersion, SCHEMA_VERSION, upsertMessages } from "../plugins/agent-memory/db";
 import { cheapTerms, gateReason } from "../plugins/agent-memory/gate";
 import { buildPrompt, parseRecallJson } from "../plugins/agent-memory/haiku";
-import { latencyStats, recentRuns, renderBlock, selectHits, type StoredHit } from "../plugins/agent-memory/injection";
+import { dedupeByText, latencyStats, recentRuns, renderBlock, selectHits, type StoredHit } from "../plugins/agent-memory/injection";
+import { search } from "../plugins/agent-memory/search";
 import { resolveFastModel } from "../plugins/agent-memory/model";
 import { registerRecall, validKept } from "../plugins/agent-memory/recall";
 import { alignFactScores } from "../plugins/agent-memory/facts";
@@ -757,4 +758,27 @@ test("generateText waits for the model list when the first call sees no models",
   expect(calls).toBe(2);
   const other: any = { experimental: { generate: { text: async () => { throw new Error("boom"); } } }, model: { list: async () => [] } };
   await expect(generateText(other, { providerID: "p", id: "m" }, "hi", new AbortController().signal)).rejects.toThrow("boom");
+});
+
+test("recall search skips subagent sessions and bridge markers, while memory_search still finds them", () => {
+  const db = openDb();
+  const t = Date.parse("2026-11-02");
+  upsertMessages(db, { id: "norm", title: "Normal", directory: "/w" }, [{ id: "n1", role: "user", ts: t, text: "zebrafish pipeline decision for the lab" }]);
+  upsertMessages(db, { id: "brief", title: "Brief", directory: "/w" }, [{ id: "b1", role: "user", ts: t, text: "You are a subagent spawned by another session. zebrafish pipeline work" }]);
+  upsertMessages(db, { id: "child", title: "Child", directory: "/w", parentId: "norm" }, [{ id: "c1", role: "assistant", ts: t, text: "zebrafish pipeline child notes" }]);
+  upsertMessages(db, { id: "bridge", title: "Bridge", directory: "/w" }, [{ id: "g1", role: "user", ts: t, text: "[slack-bridge] zebrafish pipeline restart notice" }]);
+  const recall = search(db, { terms: ["zebrafish"], recallOnly: true, perSessionCap: 0 }).map((h) => h.messageId);
+  expect(recall).toEqual(["n1"]);
+  expect(search(db, { terms: ["zebrafish"], perSessionCap: 0 }).map((h) => h.messageId).sort()).toEqual(["b1", "c1", "g1", "n1"]);
+  db.close();
+});
+
+test("identical snippets from forked sessions keep only the earliest copy", () => {
+  const hit = (messageId: string, ts: number, snippet: string) => ({ messageId, ts, snippet });
+  const kept = dedupeByText([
+    hit("late", 300, "Your setup already captures conversations."),
+    hit("early", 100, "Your setup already captures conversations!"),
+    hit("other", 200, "A different paragraph entirely."),
+  ]);
+  expect(kept.map((h) => h.messageId).sort()).toEqual(["early", "other"]);
 });

@@ -53,6 +53,19 @@ export function selectHits(hits: Hit[], ratio = 0.5): Hit[] {
   return sorted.filter((hit) => hit.score <= threshold);
 }
 
+// Forked or copied sessions repeat the same text under new ids. Keep the earliest copy of identical snippets,
+// since it is the original, and drop the rest before they use up the block.
+export function dedupeByText<T extends { snippet: string; ts: number }>(hits: T[]): T[] {
+  const key = (hit: T) => hit.snippet.toLowerCase().replace(/\W+/g, " ").trim().slice(0, 160);
+  const earliest = new Map<string, T>();
+  for (const hit of hits) {
+    const k = key(hit);
+    const seen = earliest.get(k);
+    if (!seen || hit.ts < seen.ts) earliest.set(k, hit);
+  }
+  return hits.filter((hit) => earliest.get(key(hit)) === hit);
+}
+
 export function toStored(hit: Hit): StoredHit {
   return {
     messageId: hit.messageId, sessionId: hit.sessionId, ts: hit.ts, role: hit.role,

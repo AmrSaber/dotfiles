@@ -18,6 +18,8 @@ export interface SearchInput {
   limit?: number;
   offset?: number;
   perSessionCap?: number;
+  // Recall only: leave out subagent sessions and bridge markers, which are instructions and not knowledge.
+  recallOnly?: boolean;
 }
 
 export interface Hit {
@@ -46,6 +48,12 @@ export interface StoredMessage {
 
 const SNIPPET_CHARS = 300;
 
+// A child session has a parent id, or its first message is a spawn brief (some briefs have no parent recorded).
+// Bridge markers are system text. Neither is past knowledge, so recall skips them; memory_search still finds them.
+const RECALL_FILTER = `(s.parent_id IS NULL
+  AND NOT EXISTS (SELECT 1 FROM messages f WHERE f.session_id = m.session_id AND f.seq = 1 AND f.text LIKE 'You are a subagent%')
+  AND m.text NOT LIKE '[slack-bridge%' AND m.text NOT LIKE '[slack-recover%')`;
+
 export function search(db: Database, input: SearchInput): Hit[] {
   const terms = collectTerms(input);
   const match = buildMatch(terms, input.includeAll ?? false);
@@ -64,6 +72,7 @@ export function search(db: Database, input: SearchInput): Hit[] {
   if (input.since !== undefined) { where.push("m.ts >= ?"); params.push(input.since); }
   if (input.before !== undefined) { where.push("m.ts < ?"); params.push(input.before); }
   if (input.directory) { where.push("s.directory LIKE ? ESCAPE '\\'"); params.push(`${escapeLike(input.directory)}%`); }
+  if (input.recallOnly) where.push(RECALL_FILTER);
 
   const cap = input.perSessionCap ?? 3;
   const limit = clamp(input.limit ?? 10, 1, 100);

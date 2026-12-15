@@ -58,6 +58,7 @@ export function searchEpisodes(db: Database, input: SearchInput): Hit[] {
   if (input.since !== undefined) { where.push("e.created_at >= ?"); params.push(input.since); }
   if (input.before !== undefined) { where.push("e.created_at < ?"); params.push(input.before); }
   if (input.directory) { where.push("s.directory LIKE ? ESCAPE '\\'"); params.push(`${input.directory.replace(/[\\%_]/g, (c) => `\\${c}`)}%`); }
+  if (input.recallOnly) where.push("s.parent_id IS NULL AND NOT EXISTS (SELECT 1 FROM messages f WHERE f.session_id = e.session_id AND f.seq = 1 AND f.text LIKE 'You are a subagent%')");
   const limit = Math.min(100, Math.max(1, Math.floor(input.limit ?? 10)));
   const offset = Math.max(0, Math.floor(input.offset ?? 0));
   let rows: any[];
