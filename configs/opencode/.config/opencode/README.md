@@ -12,7 +12,7 @@ The design, the measurements behind it, and the decisions are in `notes/agent-me
 
 ## What it does
 
-agent-memory stores every user and assistant message in one SQLite database and lets agents search it. Phase 1 covers capture, backfill, search tools, and a CLI. Phase 2 adds automatic recall: a background worker injects relevant past messages into the session's instructions. Phase 3 adds the distiller, which turns finished turns into searchable episodes and validated facts. The design lives in `notes/agent-memory-design.md`.
+agent-memory stores every user and assistant message in one SQLite database and lets agents search it. Phase 1 covers capture, backfill, search tools, and a CLI. Phase 2 adds automatic recall: a background worker adds relevant facts, episodes and past messages to the session history. Phase 3 adds the distiller, which turns finished turns into searchable episodes and validated facts. The design lives in `notes/agent-memory-design.md`.
 
 ### Files
 
@@ -26,14 +26,15 @@ agent-memory stores every user and assistant message in one SQLite database and 
 | `plugins/agent-memory/text.ts` | Redact secrets, expand identifiers, summarize tool input. |
 | `plugins/agent-memory/search.ts` | Search, context, get, list sessions, status. |
 | `plugins/agent-memory/tools.ts` | Register the `memory_*` tools. |
-| `plugins/agent-memory/recall.ts` | Recall worker: `prompt` and `context` hooks, turn-end prefetch, `/memory` command, latency and failure warnings. |
-| `plugins/agent-memory/gate.ts` | Cheap checks that skip recall, and keyword extraction for the no-LLM search. |
+| `plugins/agent-memory/recall.ts` | Recall worker: `prompt`, `context` and `compaction` hooks, turn-end prefetch, delivery timing, `/memory` command, latency and failure warnings. |
+| `plugins/agent-memory/gate.ts` | Cheap checks that skip recall, and keyword extraction for the distiller's search. |
 | `plugins/agent-memory/haiku.ts` | Build the recall prompt, parse the JSON reply, call `generate.text`. |
-| `plugins/agent-memory/injection.ts` | Relevance floor, entry rendering, `injection_log` reads and writes (in `ops.db`), latency stats. |
+| `plugins/agent-memory/cutoffs.ts` | `RECALL_CUTOFFS` and `selectInjection`: the ledger filter and the per-kind cutoffs. |
+| `plugins/agent-memory/injection.ts` | Injection rendering and ids, the ledger (`injection_log` reads and writes in `ops.db`), latency stats. |
 | `plugins/agent-memory/ops-db.ts` | Open `ops.db`, move the old run logs out of `memory.db`, never-throwing log writes, retention (`pruneOps`), `ops status`. |
 | `plugins/agent-memory/model.ts` | Resolve `OC_FAST_MODEL`. |
 | `plugins/agent-memory/flags.ts` | Per-session opt-out flags in the database. |
-| `plugins/agent-memory/events.ts` | Resubscribing turn-end event stream shared by capture and recall. |
+| `plugins/agent-memory/events.ts` | Resubscribing event stream shared by capture and recall. |
 | `plugins/agent-memory/backfill.ts` | Import from the OpenCode database and from the MemPalace Chroma database. |
 | `plugins/agent-memory/facts.ts` | Facts directory, front-matter parse, heading chunking, the in-memory chunk cache and `searchFacts`. |
 | `plugins/agent-memory/facts-write.ts` | The one validated, atomic, locked and logged write path for facts. |
@@ -54,7 +55,7 @@ Facts are Markdown files and are searched directly, with no database index. Each
 
 - `facts_search` greps the files. `facts_write` is the only write path: it needs a front-matter `description`, rejects text without a `[source: …, YYYY-MM-DD]` reference with an exact fix message, writes atomically under a lock. A repeated identical write is a no-op. `baseMtime` rejects a write to a file that changed since you read it.
 - Every write appends a JSON line to `~/.agent-memory/facts-writes.log` (time, session, actor, kind, path, mode, hashes, short before and after excerpts). Review it or use `git diff` in the facts repository.
-- Automatic recall also searches the facts. Fact hits show as `fact: <path> › <heading>`; their scores are rescaled onto the bm25 scale so they rank slightly above messages with an equal score and below episodes.
+- Automatic recall also searches the facts. A fact hit is a pointer (`<path> › <heading>` and a short snippet) that tells the agent which file to open.
 - Facts catalogue and instructions are injected by default. `AGENT_MEMORY_FACTS=off` (or `0`, `no`) stops it. This replaced the `organic-facts` plugin.
 
 ### Distiller
@@ -134,35 +135,41 @@ Results are text, capped at about 12,000 characters, and start with a notice tha
 
 ### Automatic recall
 
-The recall worker runs inside the OpenCode server and never blocks a turn.
+The recall worker runs inside the OpenCode server and never blocks a turn. It adds findings to the session history as a synthetic message, so they stay with the session and the prompt cache stays valid.
 
-1. The `prompt` hook starts a background run and returns at once. A turn-end event (`succeeded`) starts a prefetch run from the last exchange. A newer run for the same session aborts the older one, and a result for a superseded message is dropped before it is applied.
-2. A cheap gate skips the run (no model call) for empty or very short text, plain acknowledgements (list in `gate.ts`), `[slack-bridge` and `[slack-recover` messages, and subagent prompts that start with "You are a subagent".
-3. Otherwise the worker asks the fast model for JSON: `skip`, up to 8 `fts` keywords, a `semantic` topic, and `keep` (see below). Full-text search then runs over other sessions (OR mode, 2 hits per session, only messages older than now). Hits must score within half of the best bm25 score. Hits already shown in this session are not shown again.
-4. The result is put into the session as the instruction entry `recalled-memory`: at most 5 hits and about 2,500 characters, each with a 280-character snippet, date, role, session title, and `messageId`. A mid-turn update reaches the model at its next step.
+1. The `prompt` hook starts a background run and returns at once. A turn-end event (`succeeded`) starts a prefetch run from the last exchange. A newer run for the same session aborts the older one, and a result for a superseded message is dropped.
+2. A cheap gate skips the run (no model call) for empty or very short text, plain acknowledgements (list in `gate.ts`), `[slack-bridge`, `[slack-recover` and `<recalled-memory` messages, and subagent prompts that start with "You are a subagent".
+3. The worker asks the fast model what ADDITIONAL information the agent needs, given the recent conversation and the ledger (what the session already holds: id, date, kind, title, short snippet). The reply is JSON: `skip` and up to 6 `fts` terms for what is still missing.
+4. The code fetches up to 25 candidates per kind: messages from other sessions (OR mode, 2 per session, only older than now), episodes, and facts. It drops what the ledger holds (same id, or near-identical text) and applies the cutoffs below. Each kind is judged on its own, so an injection might hold only facts, or facts and episodes. If nothing passes, nothing is injected.
+5. The survivors go into one `<recalled-memory>` message. There is no total size budget.
 
-**Reusing the previous entry.** The model sees the entry currently in the session and answers with `keep`: the `messageId` values of previous hits that still matter, or `"all"`. Code validates the IDs against the stored list (unknown IDs are ignored), puts kept hits first, then adds new hits. The model never rewrites snippets.
+**Cutoffs** (`RECALL_CUTOFFS` in `cutoffs.ts`). bm25 is negative and lower is better, so a cutoff is a per-term limit times the number of query terms.
 
-| Model answer | Result |
-| --- | --- |
-| `skip: true` | The entry stays exactly as it is. Used for plain continuations. |
-| `keep` plus new hits | Merged entry, kept hits first, capped at 5. |
-| `keep: []` and no new hits | Topic drift: the entry is removed. |
-| Relevant hits that were all shown before | The entry stays as it is. |
+| Kind | Rule | Rendered as |
+| --- | --- | --- |
+| Facts | At least 2 distinct query terms in the chunk, at most 4, one per file and heading. | Pointer: absolute path, `›`, heading, 160-character snippet, under "Relevant facts (read the file for details)". |
+| Episodes | Unboosted bm25 at most `-0.6` per term (about -3.5 for 6 terms), at most 5. | Date, title, session, source `messageIds`, 280-character summary. |
+| Messages | bm25 at most `-1.8` per term (about -11 for 6 terms) and among the best 3 new messages. | Date, role, session title, `messageId`, `sessionId`, 280-character snippet. |
 
-The step-one search in the `context` hook (keyword search, no model, about 30 ms) fires only when the session has no entry yet. The model result replaces it.
+The numbers come from 136 real prompts judged by one model, with noise of about ±0.3 on the episode cutoff and ±1 to 2.6 on the message cutoff (reports in `notes/agent-memory-calibration/`). With the calibrated cutoffs about 1.4 messages, 2.8 episodes and 0.5 facts passed per prompt in that sample. Recalibrate after the query prompt or the episode index changes. In a replay on the real index most prompts reached the caps (4 facts, 5 episodes, 3 messages), about 4,000 characters per injection.
+
+**The ledger.** The ids already injected into a session, kept in `injection_log` (`ops.db`) so a restart keeps them. A compaction hook writes a `compaction` row, and the ledger then starts empty: the history is summarised, so the findings might be sent again. Facts are keyed by file and heading, not by chunk number. The ledger needs the log: without `ops.db` the plugin falls back to its own memory, which a restart loses.
+
+**Delivery.** The message is added with `ctx.session.synthetic` (`delivery: "steer"`, `resume: false`, a short `description` such as "Recall: 2 facts, 1 episode") and an `id` built from the session, the ledger epoch and the sorted hit ids, so a retry adds nothing. It never starts the agent. But an agent that is still running reads it with one more model call, which makes it answer a second time when the message lands during its last answer. So the message waits for a running tool call (a step follows anyway) or for the end of the turn, when it stays in the inbox until the next prompt. After 60 s without a signal it lands anyway. The synthetic message is not captured, not shown to the query step as conversation, and a message that starts with `<recalled-memory` never triggers recall.
+
+**Old entries.** Earlier versions kept findings in the `recalled-memory` instruction entry. Each session removes it once, on its first run (or on `/memory off`).
 
 The `context` hook also adds a static `## Agent memory` instruction section to the system prompt. It is cheap, never throws, and fails open.
 
-**Opt-out.** `/memory off`, `/memory on`, `/memory status`, or `/memory` alone to toggle. The flag lives in the `session_flags` table, so it survives restarts. Off removes the entry and stops recall; capture and the tools stay on. A subagent follows its parent's flag unless it has its own. The command answers through a synthetic message that starts no model turn.
+**Opt-out.** `/memory off`, `/memory on`, `/memory status`, or `/memory` alone to toggle. The flag lives in the `session_flags` table, so it survives restarts. Off stops recall; messages already in the history stay. Capture and the tools stay on. A subagent follows its parent's flag unless it has its own. The command answers through a synthetic message that starts no model turn.
 
-**Latency policy.** `total_ms` runs from the trigger to the entry landing. From 1,000 to 2,000 ms, the next model call gets a `<memory-warning>` telling the agent to mention the slowness once. Above 2,000 ms the warning is stronger. Each severity shows once per session. Three failures in a row (model error, unparseable reply) stage a one-time warning that names `agent-memory.log` and `cli.ts doctor`. The worker itself times out after 15 s.
+**Latency policy.** `total_ms` runs from the trigger to the message being ready, without the time it waited for a safe moment. From 1,000 to 2,000 ms, the next model call gets a `<memory-warning>` telling the agent to mention the slowness once. Above 2,000 ms the warning is stronger. Each severity shows once per session. Three failures in a row (model error, unparseable reply, failed send) stage a one-time warning that names `agent-memory.log` and `cli.ts doctor`. The worker itself times out after 15 s.
 
-**`injection_log`** (in `ops.db`). Every worker run writes one row: trigger (`prompt`, `cheap`, `turn_end`), timings (`haiku_ms`, `search_ms`, `total_ms`), `skipped_reason`, the query, `hit_ids_json`, `kept_ids_json`, `new_ids_json`, `hits_json` (the full entry, used to rebuild it after a restart), `injected_chars`, `landed_before_turn_end`, and `error`. `memory_status` and `cli.ts injections` summarize it.
+**`injection_log`** (in `ops.db`). Every worker run writes one row: trigger (`prompt`, `turn_end`, or `compaction` for a ledger reset), timings (`haiku_ms`, `search_ms`, `total_ms`), `skipped_reason` (`haiku_skip`, `no_hits`, `already_shown`, `below_cutoff`, `superseded`, and the gate reasons), `query_json` (terms, `fetched`, `fresh` after the ledger, `passed` per kind, `ledgerSize`, `deferredMs`, `delivery`), `hit_ids_json` and `hits_json` (what was injected; the ledger is rebuilt from these rows), `injected_chars`, `landed_before_turn_end`, and `error`. The `kept_ids_json` and `new_ids_json` columns of older rows are unused. `memory_status` and `cli.ts injections` summarize it.
 
 ### Two databases
 
-`memory.db` holds the messages, sessions, episodes, the distiller watermark (`distill_state`) and the opt-out flags. `ops.db` holds the two run logs. A log write that fails is logged once and skipped, so a missing, locked or corrupt `ops.db` never breaks recall or distillation. A corrupt file moves aside (`ops.db.corrupt-<time>`) and a new one starts. If `ops.db` or a row is gone, a restart finds no previous recall entry and recall starts fresh.
+`memory.db` holds the messages, sessions, episodes, the distiller watermark (`distill_state`) and the opt-out flags. `ops.db` holds the two run logs. A log write that fails is logged once and skipped, so a missing, locked or corrupt `ops.db` never breaks recall or distillation. A corrupt file moves aside (`ops.db.corrupt-<time>`) and a new one starts. If `ops.db` or a row is gone, a restart finds an empty ledger, so findings already in the history can be sent again.
 
 On open, `memory.db` (schema v7) copies any `injection_log` and `distill_log` rows it still has into `ops.db` by id, checks the counts and then drops the old tables. If the copy fails, the old tables stay and the next open retries. An older plugin process that keeps writing the old tables is picked up on the next open.
 

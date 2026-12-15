@@ -8,7 +8,7 @@ export const ACKNOWLEDGEMENTS = [
 ];
 
 const MIN_CHARS = 12;
-const SYSTEM_PREFIXES = ["[slack-bridge", "[slack-recover"];
+const SYSTEM_PREFIXES = ["[slack-bridge", "[slack-recover", "<recalled-memory"];
 
 // Return why a message needs no recall, or undefined when it is worth a search.
 export function gateReason(raw: string): string | undefined {

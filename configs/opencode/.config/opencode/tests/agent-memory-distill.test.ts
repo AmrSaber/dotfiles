@@ -7,11 +7,11 @@ import { chunkMessages, distillSession, loadContext, parseDistillJson, registerD
 import {
   BACKOFF_MS, distillStatusLines, distillSummary, getState, pendingSessions, resetDistillWarning, takeDistillWarning,
 } from "../plugins/agent-memory/distill-state";
-import { alignEpisodeScores, listEpisodes, searchEpisodes } from "../plugins/agent-memory/episodes";
+import { listEpisodes, searchEpisodes } from "../plugins/agent-memory/episodes";
 import { factsDirectory } from "../plugins/agent-memory/facts";
 import { FACTS_RULES } from "../plugins/agent-memory/facts-rules";
 import { writeFlag } from "../plugins/agent-memory/flags";
-import { renderBlock } from "../plugins/agent-memory/injection";
+import { renderInjection } from "../plugins/agent-memory/injection";
 import { factsWriteLogPath } from "../plugins/agent-memory/paths";
 import { registerRecall } from "../plugins/agent-memory/recall";
 import { registerTools } from "../plugins/agent-memory/tools";
@@ -811,17 +811,16 @@ test("memory_search returns episodes first, and kind limits the search", async (
   expect(status).toContain("distill: enabled, 1 episodes");
 });
 
-test("episode hits render with title, session and source ids, and keep their identity through storage", () => {
-  const { block, hits } = renderBlock([{
+test("episode hits render with title, session and source ids", () => {
+  const { text: block } = renderInjection({ facts: [], messages: [], episodes: [{
     messageId: "episode:7", sessionId: "ses_x", ts: Date.parse("2026-12-01"), role: "episode", title: "Gerrit chat", snippet: "Summary text here.",
     episode: { id: 7, title: "Gerrit ports", messageIds: ["msg_1", "msg_2"] },
-  }]);
-  expect(hits).toHaveLength(1);
+  }] }, "/facts");
   expect(block).toContain('episode [2026-12-01] "Gerrit ports" (Gerrit chat, messageIds=msg_1,msg_2, sessionId=ses_x)');
   expect(block).toContain("Summary text here.");
 });
 
-test("recall finds episodes through Haiku's terms and ranks them above facts and messages", async () => {
+test("recall finds episodes through Haiku's terms and lists them before messages", async () => {
   const old = Date.parse("2026-11-01");
   const db = openDb();
   upsertMessages(db, { id: "past", title: "Old gerrit chat", directory: "/w" }, [
@@ -833,21 +832,22 @@ test("recall finds episodes through Haiku's terms and ranks them above facts and
   await distillSession(fakeDeps([reply({ episodes: [{ title: "Gerrit SSH port blocked", summary: "Gerrit ssh port 29418 is blocked, so the http remote was chosen.", keywords: ["gerrit"], message_ids: [mid("past2", 1)] }] })]), "past2");
 
   const hooks = new Map<string, (event: any) => any>();
-  const puts: any[] = [];
+  const sent: any[] = [];
   const ctx: any = {
     session: {
       hook: async (name: string, cb: any) => { hooks.set(name, cb); return { dispose: async () => {} }; },
       get: async ({ sessionID }: any) => ({ id: sessionID }), context: async () => [],
-      synthetic: async () => {}, instructions: { entry: { put: async (i: any) => { puts.push(i); }, remove: async () => {} } },
+      synthetic: async (i: any) => { sent.push(i); }, instructions: { entry: { put: async () => {}, remove: async () => {} } },
     },
     command: { transform: async (cb: any) => { cb({ add() {} }); return { dispose: async () => {} }; } },
     event: eventsContext().ctx.event,
-    experimental: { generate: { text: async () => ({ text: '{"skip":false,"fts":["gerrit","ssh","29418"],"keep":[]}' }) } },
+    experimental: { generate: { text: async () => ({ text: '{"skip":false,"fts":["gerrit","ssh","29418"]}' }) } },
   };
-  cleanups.push(await registerRecall(ctx, { prefetchDelayMs: 1e9 }));
+  // The test index is tiny, so no score reaches the calibrated cutoffs.
+  cleanups.push(await registerRecall(ctx, { prefetchDelayMs: 1e9, cutoffs: { poolPerKind: 25, facts: { minTerms: 2, max: 4 }, episodes: { perTermBm25: 0, max: 5 }, messages: { perTermBm25: 0, maxRank: 3, perSessionCap: 2 } } }));
   hooks.get("prompt")!({ sessionID: "current", messageID: "msg_now", prompt: { text: "why is the gerrit ssh port blocked again?" }, delivery: "steer" });
-  await waitFor(() => puts.length > 0);
-  const text = puts[0].value as string;
+  await waitFor(() => sent.length > 0);
+  const text = sent[0].text as string;
   expect(text).toContain('episode [');
   expect(text).toContain('"Gerrit SSH port blocked"');
   expect(text.indexOf("episode [")).toBeLessThan(text.indexOf("assistant in"));
@@ -900,17 +900,6 @@ test("a v4 database copy migrates to v5, keeps its data and gets working episode
   expect(pendingSessions(migrated, Date.now() + 10, { maxAgeMs: 1e15 })).toHaveLength(1);
   migrated.close();
   expect(schemaVersion(openDb(copy))).toBe(SCHEMA_VERSION);
-});
-
-test("episode scores are aligned to the message index so a small episodes index is not filtered out", () => {
-  const msg = (score: number): any => ({ messageId: "m", score });
-  const epi = (score: number): any => ({ messageId: "e", score });
-  const aligned = alignEpisodeScores([msg(-5), msg(-3)], [epi(-0.00001), epi(-0.000005)]);
-  expect(aligned[0].score).toBeCloseTo(-6);
-  expect(aligned[1].score / aligned[0].score).toBeCloseTo(0.5);
-  const strong = [epi(-9)];
-  expect(alignEpisodeScores([msg(-5)], strong)).toBe(strong);
-  expect(alignEpisodeScores([], [epi(-1)])[0].score).toBe(-1);
 });
 
 test("a periodic sweep retries a session whose backoff passed while no timer was alive", async () => {

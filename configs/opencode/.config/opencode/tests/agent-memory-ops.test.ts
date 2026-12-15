@@ -4,7 +4,7 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 
 import { join } from "node:path";
 import { openDb, SCHEMA_VERSION, upsertMessages } from "../plugins/agent-memory/db";
 import { insertLog, recentLog } from "../plugins/agent-memory/distill-state";
-import { insertRun, lastEntryHits, type RunRecord } from "../plugins/agent-memory/injection";
+import { insertRun, ledgerEpoch, ledgerHits, type RunRecord } from "../plugins/agent-memory/injection";
 import { closeOps, openOpsDb, opsHandle, pruneOps, retentionDays } from "../plugins/agent-memory/ops-db";
 import { logPath, opsDbPath } from "../plugins/agent-memory/paths";
 import { registerTools } from "../plugins/agent-memory/tools";
@@ -19,7 +19,7 @@ const count = (db: Database, table: string) => (db.query(`SELECT COUNT(*) AS n F
 
 const run = (over: Partial<RunRecord> = {}): RunRecord => ({
   sessionId: "s", messageId: null, trigger: "prompt", startedAt: Date.now(), landedAt: Date.now(), haikuMs: 1, searchMs: 1, totalMs: 2,
-  skippedReason: null, query: undefined, hitIds: null, keptIds: null, newIds: null, hits: null, injectedChars: 0, landedBeforeTurnEnd: null, error: null, ...over,
+  skippedReason: null, query: undefined, hitIds: null, hits: null, injectedChars: 0, landedBeforeTurnEnd: null, error: null, ...over,
 });
 
 const storedHit = { messageId: "m1", sessionId: "x", ts: 1, role: "user", title: "T", snippet: "S" };
@@ -135,15 +135,30 @@ test("an unopenable ops.db skips the write instead of throwing", () => {
   expect(recentLog(undefined, 5)).toEqual([]);
 });
 
-test("the previous entry is rebuilt from ops.db, and is empty when the file or the row is missing", () => {
-  expect(lastEntryHits(undefined, "s")).toEqual([]);
-  insertRun(run({ hits: [storedHit] }));
-  expect(lastEntryHits(opsHandle(), "s")).toEqual([storedHit]);
+test("the ledger is rebuilt from ops.db, starts after the last compaction, and is empty when the file or the row is missing", () => {
+  expect(ledgerHits(undefined, "s")).toEqual([]);
+  const injected = { delivery: "synthetic" };
+  insertRun(run({ hits: [storedHit], query: injected }));
+  insertRun(run({ hits: [{ ...storedHit, messageId: "m2" }], query: injected }));
+  insertRun(run({ sessionId: "other", hits: [{ ...storedHit, messageId: "m3" }], query: injected }));
+  // Rows of the earlier entry-based recall carry no delivery marker: their hits were never in the history.
+  insertRun(run({ hits: [{ ...storedHit, messageId: "legacy" }] }));
+  expect(ledgerHits(opsHandle(), "s").map((h) => h.messageId)).toEqual(["m1", "m2"]);
+  expect(ledgerEpoch(opsHandle(), "s")).toBe(0);
+
+  insertRun(run({ trigger: "compaction", landedAt: null }));
+  expect(ledgerHits(opsHandle(), "s")).toEqual([]);
+  expect(ledgerEpoch(opsHandle(), "s")).toBeGreaterThan(0);
+  insertRun(run({ hits: [{ ...storedHit, messageId: "m4" }], query: injected }));
+  expect(ledgerHits(opsHandle(), "s").map((h) => h.messageId)).toEqual(["m4"]);
+  expect(ledgerHits(opsHandle(), "other").map((h) => h.messageId)).toEqual(["m3"]);
+
   pruneOps(opsHandle()!, { days: 1, now: Date.now() + 2 * DAY });
-  expect(lastEntryHits(opsHandle(), "s")).toEqual([]);
+  expect(ledgerHits(opsHandle(), "s")).toEqual([]);
   closeOps();
   const broken = new Database(":memory:");
-  expect(lastEntryHits(broken, "s")).toEqual([]);
+  expect(ledgerHits(broken, "s")).toEqual([]);
+  expect(ledgerEpoch(broken, "s")).toBe(0);
 });
 
 test("retention deletes only old rows in both tables and 0 keeps everything", () => {

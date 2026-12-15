@@ -2,9 +2,8 @@ import { createHash } from "node:crypto";
 import { readdirSync, readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { isAbsolute, join, relative, resolve } from "node:path";
-import { collectTerms, makeSnippet, type Hit } from "./search";
+import { collectTerms, makeSnippet } from "./search";
 import { expandIdentifiers, identifierWords, redact } from "./text";
-import { EPISODE_BOOST } from "./episodes";
 import type { Fact } from "./facts-rules";
 
 export const CHUNK_CHARS = 1500;
@@ -22,6 +21,8 @@ export interface FactHit {
   snippet: string;
   // Weighted count of matched terms: higher is better.
   score: number;
+  // How many distinct query terms the chunk matched.
+  matched: number;
   mtime: number;
 }
 
@@ -158,26 +159,28 @@ export function searchFacts(input: { terms: string[]; includeAll?: boolean; limi
   const hits: FactHit[] = [];
   for (const [path, file] of loadFiles(root)) {
     for (const chunk of file.chunks) {
-      const score = scoreChunk(chunk, terms, includeAll);
+      const { score, matched } = scoreChunk(chunk, terms, includeAll);
       if (score <= 0) continue;
-      hits.push({ path, heading: chunk.heading, ord: chunk.ord, score, mtime: file.mtime, snippet: makeSnippet(chunk.text, snippetTerms) });
+      hits.push({ path, heading: chunk.heading, ord: chunk.ord, score, matched, mtime: file.mtime, snippet: makeSnippet(chunk.text, snippetTerms) });
     }
   }
   return hits.sort((a, b) => b.score - a.score || a.path.localeCompare(b.path) || a.ord - b.ord).slice(0, limit);
 }
 
-function scoreChunk(chunk: SearchChunk, terms: Array<{ alternatives: string[] }>, includeAll: boolean): number {
+function scoreChunk(chunk: SearchChunk, terms: Array<{ alternatives: string[] }>, includeAll: boolean): { score: number; matched: number } {
   let total = 0;
+  let matched = 0;
   for (const group of terms) {
     const count = Math.max(...group.alternatives.map((alternative) => countOf(chunk.haystack, alternative)));
     const inMeta = group.alternatives.some((alternative) => chunk.meta.includes(alternative));
     if (!count && !inMeta) {
-      if (includeAll) return 0;
+      if (includeAll) return { score: 0, matched: 0 };
       continue;
     }
+    matched++;
     total += (1 + Math.log(Math.max(1, count))) * (inMeta ? META_BOOST : 1);
   }
-  return total;
+  return { score: total, matched };
 }
 
 function countOf(haystack: string, needle: string): number {
@@ -214,25 +217,6 @@ function parseFile(path: string, content: string, stat: { mtimeMs: number; size:
     };
   });
   return { mtime: stat.mtimeMs, size: stat.size, description, chunks };
-}
-
-// Facts rank slightly above messages with an equal score, and below episodes: they are curated and distilled.
-const FACT_BOOST = 1.1;
-
-// Fact hits shaped like message hits, so recall can rank, filter and dedupe all kinds together. Fact scores are
-// weighted term counts (higher is better), so map them onto the bm25 scale (negative, lower is better): the best fact
-// ties with the best message times the boost (or with the best episode, undone of its boost), and the ratios among facts stay.
-export function alignFactScores(messageHits: Hit[], episodeHits: Hit[], factHits: FactHit[]): Hit[] {
-  if (!factHits.length) return [];
-  const best = Math.max(...factHits.map((hit) => hit.score));
-  const anchor = messageHits.length
-    ? Math.min(...messageHits.map((hit) => hit.score))
-    : episodeHits.length ? Math.min(...episodeHits.map((hit) => hit.score)) / EPISODE_BOOST : -1;
-  const target = (anchor < 0 ? anchor : -1) * FACT_BOOST;
-  return factHits.map((hit) => ({
-    messageId: `fact:${hit.path}#${hit.ord}`, sessionId: "", sessionTitle: hit.heading, ts: hit.mtime, role: "fact",
-    snippet: hit.snippet, score: target * (hit.score / best), fact: { path: hit.path, heading: hit.heading },
-  }));
 }
 
 export function sha(text: string): string {

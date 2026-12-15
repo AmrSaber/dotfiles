@@ -89,6 +89,19 @@ test("a finished turn is spooled, drained by the worker and committed with tools
   db.close();
 });
 
+test("a recall message injected into the history is never captured, so recall cannot feed on itself or reach the distiller", async () => {
+  const recall = { type: "synthetic", id: "msg_recall", description: "Recall: 1 fact", text: '<recalled-memory note="x">ZZZRECALLED gerrit finding</recalled-memory>' };
+  const ctx = fakeContext([messages()[0], recall, messages()[2]]);
+  cleanups.push(await registerCapture(ctx as any, { launch: inProcessLaunch }));
+  await ctx.emit({ type: "session.execution.succeeded", data: { sessionID: "ses_a" } });
+  await ctx.hooks.get("compaction")!({ sessionID: "ses_a" });
+  const db = openDb();
+  expect(db.query("SELECT id FROM messages ORDER BY seq").all()).toEqual([{ id: "msg_1" }, { id: "msg_2" }]);
+  expect(db.query("SELECT COUNT(*) AS n FROM messages WHERE text LIKE '%ZZZRECALLED%' OR fts_text LIKE '%ZZZRECALLED%'").get()).toEqual({ n: 0 });
+  expect(db.query("SELECT COUNT(*) AS n FROM messages_fts WHERE messages_fts MATCH 'ZZZRECALLED'").get()).toEqual({ n: 0 });
+  db.close();
+});
+
 test("a repeated capture only adds new and grown messages", async () => {
   const ctx = fakeContext();
   cleanups.push(await registerCapture(ctx as any, { launch: inProcessLaunch }));

@@ -85,18 +85,6 @@ export function searchEpisodes(db: Database, input: SearchInput): Hit[] {
   }));
 }
 
-// bm25 depends on corpus size: a small episodes index scores far weaker than the message index for an equally good match,
-// so the relevance floor would drop every episode. Rescale episode scores so the best episode ties with the best message
-// (times the boost); the ratios among episodes stay as they are.
-export function alignEpisodeScores(messageHits: Hit[], episodeHits: Hit[]): Hit[] {
-  if (!episodeHits.length || !messageHits.length) return episodeHits;
-  const bestMessage = Math.min(...messageHits.map((hit) => hit.score));
-  const bestEpisode = Math.min(...episodeHits.map((hit) => hit.score));
-  if (bestEpisode >= 0 || bestMessage >= 0 || bestEpisode <= bestMessage) return episodeHits;
-  const factor = (bestMessage * EPISODE_BOOST) / bestEpisode;
-  return episodeHits.map((hit) => ({ ...hit, score: hit.score * factor }));
-}
-
 export function listEpisodes(db: Database, input: { sessionId?: string; limit?: number } = {}): EpisodeRow[] {
   const rows = db.query(`
     SELECT e.*, s.title AS session_title FROM episodes e JOIN sessions s ON s.id = e.session_id

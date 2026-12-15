@@ -122,7 +122,7 @@ async function main() {
       out({ stats, rows }, () => [
         `latency over ${stats.runs} landed LLM runs: avg ${stats.avgMs} ms, p95 ${stats.p95Ms} ms, <1s ${stats.under1s}, 1-2s ${stats.between1and2s}, >2s ${stats.over2s}, landed before turn end ${stats.landedBeforeTurnEndPct ?? "-"}%`,
         ...rows.map((r) => `#${r.id} ${iso(r.started_at)} ${r.trigger.padEnd(8)} total=${r.total_ms ?? "-"}ms haiku=${r.haiku_ms ?? "-"} search=${r.search_ms ?? "-"} ` +
-          `kept=${r.kept_ids_json ? JSON.parse(r.kept_ids_json).length : 0} new=${r.new_ids_json ? JSON.parse(r.new_ids_json).length : 0} ` +
+          `injected=${r.hit_ids_json ? JSON.parse(r.hit_ids_json).length : 0} ` +
           `${r.skipped_reason ? `skipped=${r.skipped_reason} ` : ""}${r.error ? `error=${r.error.slice(0, 80)}` : ""}`.trimEnd()),
       ].join("\n"));
       return;

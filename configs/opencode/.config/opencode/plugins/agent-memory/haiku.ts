@@ -4,9 +4,6 @@ import { resolveFastModel, type ModelRef } from "./model";
 export interface RecallQuery {
   skip: boolean;
   fts: string[];
-  semantic: string;
-  // Message IDs of previous hits to keep, or "all". Validated against the stored list by the caller.
-  keep: string[] | "all";
 }
 
 export interface HistoryMessage {
@@ -14,42 +11,41 @@ export interface HistoryMessage {
   text: string;
 }
 
-export interface PreviousHit {
-  messageId: string;
+// One finding the session already holds, as the query step sees it.
+export interface LedgerEntry {
+  id: string;
   date: string;
-  role: string;
+  kind: "fact" | "episode" | "message";
   title: string;
   snippet: string;
 }
 
 const INSTRUCTIONS =
-  "You are a memory-recall worker for an AI coding agent. The user just sent a message. " +
-  "Decide whether past conversations (other sessions) could contain context that helps, and write search queries for a memory index. " +
+  "You are a memory-recall worker for an AI coding agent. Findings from past sessions and from the facts notes can be added to the conversation. " +
+  "Based on the current conversation and on what has already been fetched (listed below, if anything), decide what ADDITIONAL information we need to fetch, " +
+  "and write search queries for a memory index. Ask only for what is still missing: never repeat a topic that the fetched items already cover. " +
   'Reply ONLY strict JSON with double-quoted keys, no prose: {"skip":false,"fts":["up to 6 keywords or short exact phrases likely to appear verbatim in relevant past messages: ' +
-  'project names, identifiers, filenames, rare terms, likely synonyms"],"keep":["messageIds of previous hits still relevant"]}. ' +
-  'Use "skip":true if the message is a plain acknowledgement or continuation needing no new lookup: the current recalled context then stays exactly as it is. ' +
-  'If the topic changed and nothing previous applies, use "keep":[] and write new queries.';
+  'project names, identifiers, filenames, rare terms, likely synonyms"]}. A phrase must match exactly, so prefer single words and use a phrase only for a distinctive one. ' +
+  'Use "skip":true if the message is a plain acknowledgement or continuation, or if nothing more is needed.';
 
-const PREVIOUS_RULES =
-  "PREVIOUS RECALLED CONTEXT (currently in the agent's instructions):\n{previous}\n" +
-  "You may keep any of it that is still relevant to the new message: list those messageIds in keep, or use keep:\"all\". " +
-  "Kept hits stay in the agent's instructions and are merged with the results of your new queries. " +
-  "If the topic changed, keep is empty. Do not rewrite or summarize previous hits.";
+const FETCHED_RULES =
+  "ALREADY FETCHED (these are already in the conversation, newest last):\n{ledger}";
 
 const HISTORY_CHARS = 400;
 const MESSAGE_CHARS = 1500;
-const PREVIOUS_SNIPPET_CHARS = 200;
+const LEDGER_SNIPPET_CHARS = 120;
+const LEDGER_ENTRIES = 20;
 
-export function buildPrompt(history: HistoryMessage[], message: string, previous: PreviousHit[] = [], prefetch = false): string {
+export function buildPrompt(history: HistoryMessage[], message: string, ledger: LedgerEntry[] = [], prefetch = false): string {
   const recent = history.map((m) => `[${m.role}] ${clip(m.text, HISTORY_CHARS)}`).join("\n");
   const note = prefetch
     ? "The turn above just finished and the user's next message is unknown. Write queries for the topic they will most likely continue with."
     : "";
-  const before = previous.map((hit) =>
-    `- ${hit.messageId} [${hit.date}] ${hit.role} in "${hit.title}": ${clip(hit.snippet, PREVIOUS_SNIPPET_CHARS)}`).join("\n");
+  const fetched = ledger.slice(-LEDGER_ENTRIES).map((entry) =>
+    `- ${entry.id} [${entry.date}] ${entry.kind} "${clip(entry.title, 60)}": ${clip(entry.snippet, LEDGER_SNIPPET_CHARS)}`).join("\n");
   return [
     INSTRUCTIONS,
-    previous.length ? PREVIOUS_RULES.replace("{previous}", before) : "",
+    ledger.length ? FETCHED_RULES.replace("{ledger}", fetched) : "",
     recent ? `Recent conversation (oldest first):\n${recent}` : "",
     note,
     prefetch ? "" : `New user message:\n${clip(message, MESSAGE_CHARS)}`,
@@ -77,12 +73,7 @@ export function parseRecallJson(text: string): RecallQuery | undefined {
       .filter((term: unknown): term is string => typeof term === "string")
       .map((term: string) => term.trim())
       .filter((term: string) => term && term.length <= 80);
-    return {
-      skip: value.skip === true,
-      fts: [...new Set<string>(fts)].slice(0, 6),
-      semantic: typeof value.semantic === "string" ? value.semantic : "",
-      keep: value.keep === "all" ? "all" : (Array.isArray(value.keep) ? value.keep : []).filter((id: unknown): id is string => typeof id === "string"),
-    };
+    return { skip: value.skip === true, fts: [...new Set<string>(fts)].slice(0, 6) };
   } catch {
     return undefined;
   }
