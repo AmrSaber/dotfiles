@@ -29,7 +29,8 @@ agent-memory stores every user and assistant message in one SQLite database and 
 | `plugins/agent-memory/recall.ts` | Recall worker: `prompt` and `context` hooks, turn-end prefetch, `/memory` command, latency and failure warnings. |
 | `plugins/agent-memory/gate.ts` | Cheap checks that skip recall, and keyword extraction for the no-LLM search. |
 | `plugins/agent-memory/haiku.ts` | Build the recall prompt, parse the JSON reply, call `generate.text`. |
-| `plugins/agent-memory/injection.ts` | Relevance floor, entry rendering, `injection_log` reads and writes, latency stats. |
+| `plugins/agent-memory/injection.ts` | Relevance floor, entry rendering, `injection_log` reads and writes (in `ops.db`), latency stats. |
+| `plugins/agent-memory/ops-db.ts` | Open `ops.db`, move the old run logs out of `memory.db`, never-throwing log writes, retention (`pruneOps`), `ops status`. |
 | `plugins/agent-memory/model.ts` | Resolve `OC_FAST_MODEL`. |
 | `plugins/agent-memory/flags.ts` | Per-session opt-out flags in the database. |
 | `plugins/agent-memory/events.ts` | Resubscribing turn-end event stream shared by capture and recall. |
@@ -39,7 +40,7 @@ agent-memory stores every user and assistant message in one SQLite database and 
 | `plugins/agent-memory/facts-rules.ts` | `FACTS_RULES`, `agentInstructions()` and `renderCatalogue()`. |
 | `plugins/agent-memory/distill.ts` | The distiller: per-session flock loop, chunking, Haiku call, fact validation and writing, atomic commit, queue and event wiring. |
 | `plugins/agent-memory/distill-prompt.ts` | The distiller prompt (SOP plus `FACTS_RULES`). |
-| `plugins/agent-memory/distill-state.ts` | Watermark and retry state, backoff, pending-session query, `distill_log`, status lines, one-time warning. |
+| `plugins/agent-memory/distill-state.ts` | Watermark and retry state, backoff, pending-session query, `distill_log` (in `ops.db`), status lines, one-time warning. |
 | `plugins/agent-memory/episodes.ts` | Insert, search and list episodes. |
 | `plugins/agent-memory/lock.ts` | Non-blocking and timeout `flock` helpers. |
 | `plugins/agent-memory/cli.ts` | Command-line access to all of the above. |
@@ -76,13 +77,14 @@ After a turn ends (`session.execution.succeeded`), and for any backlog at plugin
 5. Episodes and the watermark commit in one transaction with `UPDATE … WHERE last_seq = ?`. A stale writer changes no row and rolls back.
 6. Facts are written before the commit, under the facts-write lock from step 1 (two sessions can write one file). A fact whose source block is already in the file is a no-op, so a crash before the commit duplicates nothing on retry. The kernel drops the flock of a dead process.
 
-Tables: `distill_state` (watermark, dirty flag, status, attempts, next try), `episodes` (+ `episodes_fts`), `distill_log` (one row per chunk: timings, episode and fact counts by kind, rejections, error).
+Tables: `distill_state` (watermark, dirty flag, status, attempts, next try), `episodes` (+ `episodes_fts`), `distill_log` in `ops.db` (one row per chunk: timings, episode and fact counts by kind, rejections, error).
 
 ### Data locations
 
 | Path | Content |
 | --- | --- |
 | `~/.agent-memory/memory.db` | SQLite database (WAL mode). Back it up with `cli.ts backup`, which uses `VACUUM INTO`. |
+| `~/.agent-memory/ops.db` | SQLite database (WAL mode) with the two run logs only: `injection_log` and `distill_log`. Disposable and pruned by retention. The S3 backup (`backup-agents-memory`) snapshots `memory.db` only, so `ops.db` is excluded on purpose. |
 | `~/.agent-memory/spool/` | Snapshots waiting for the worker. Corrupt files move to `spool/bad/`. |
 | `~/.agent-memory/agent-memory.log` | Capture and worker failures. Plugins have no logger and console output is dropped, so check this file. It trims itself at 1 MB. |
 | `~/.agent-memory/worker.lock` | PID lock so only one worker drains at a time. |
@@ -95,6 +97,7 @@ Tables: `distill_state` (watermark, dirty flag, status, attempts, next try), `ep
 | `AGENT_MEMORY_FACTS` | `off`, `0` or `no` stops the facts catalogue and instructions from being injected. On by default. |
 | `ORGANIC_FACTS_DIR` | Facts directory. Default `~/.agent-memory/facts`. |
 | `AGENT_MEMORY_RECALL` | `false`, `0`, or `no` turns automatic recall off for every session. Capture and tools stay on. |
+| `AGENT_MEMORY_OPS_RETENTION_DAYS` | Delete `ops.db` run-log rows older than this many days, at plugin start and then daily. Default 90; `0` keeps everything. |
 | `AGENT_MEMORY_DISTILL` | `false`, `0`, or `no` turns the distiller off. |
 | `AGENT_MEMORY_DISTILL_CONCURRENCY` | Model calls in flight per plugin instance. Default 2, at most 8. |
 | `AGENT_MEMORY_DISTILL_MAX_AGE_DAYS` | The startup sweep skips sessions whose last message is older. Default 30. |
@@ -153,7 +156,13 @@ The `context` hook also adds a static `## Agent memory` instruction section to t
 
 **Latency policy.** `total_ms` runs from the trigger to the entry landing. From 1,000 to 2,000 ms, the next model call gets a `<memory-warning>` telling the agent to mention the slowness once. Above 2,000 ms the warning is stronger. Each severity shows once per session. Three failures in a row (model error, unparseable reply) stage a one-time warning that names `agent-memory.log` and `cli.ts doctor`. The worker itself times out after 15 s.
 
-**`injection_log`.** Every worker run writes one row: trigger (`prompt`, `cheap`, `turn_end`), timings (`haiku_ms`, `search_ms`, `total_ms`), `skipped_reason`, the query, `hit_ids_json`, `kept_ids_json`, `new_ids_json`, `hits_json` (the full entry, used to rebuild it after a restart), `injected_chars`, `landed_before_turn_end`, and `error`. `memory_status` and `cli.ts injections` summarize it.
+**`injection_log`** (in `ops.db`). Every worker run writes one row: trigger (`prompt`, `cheap`, `turn_end`), timings (`haiku_ms`, `search_ms`, `total_ms`), `skipped_reason`, the query, `hit_ids_json`, `kept_ids_json`, `new_ids_json`, `hits_json` (the full entry, used to rebuild it after a restart), `injected_chars`, `landed_before_turn_end`, and `error`. `memory_status` and `cli.ts injections` summarize it.
+
+### Two databases
+
+`memory.db` holds the messages, sessions, episodes, the distiller watermark (`distill_state`) and the opt-out flags. `ops.db` holds the two run logs. A log write that fails is logged once and skipped, so a missing, locked or corrupt `ops.db` never breaks recall or distillation. A corrupt file moves aside (`ops.db.corrupt-<time>`) and a new one starts. If `ops.db` or a row is gone, a restart finds no previous recall entry and recall starts fresh.
+
+On open, `memory.db` (schema v7) copies any `injection_log` and `distill_log` rows it still has into `ops.db` by id, checks the counts and then drops the old tables. If the copy fails, the old tables stay and the next open retries. An older plugin process that keeps writing the old tables is picked up on the next open.
 
 ### CLI
 
@@ -168,6 +177,8 @@ bun plugins/agent-memory/cli.ts status
 bun plugins/agent-memory/cli.ts backfill --from-opencode --from-palace
 bun plugins/agent-memory/cli.ts backup ~/backups/memory.db
 bun plugins/agent-memory/cli.ts injections --limit 20
+bun plugins/agent-memory/cli.ts ops status
+bun plugins/agent-memory/cli.ts ops prune --days 30
 bun plugins/agent-memory/cli.ts distill --session <id> [--dry-run] [--force]
 bun plugins/agent-memory/cli.ts distill --all-pending
 bun plugins/agent-memory/cli.ts episodes --session <id>

@@ -1,6 +1,6 @@
 import { beforeEach, expect, test } from "bun:test";
 import type { Database } from "bun:sqlite";
-import { openDb, upsertMessages } from "../plugins/agent-memory/db";
+import { openDb, SCHEMA_VERSION, upsertMessages } from "../plugins/agent-memory/db";
 import { context, getMessage, listSessions, parseTime, search, status } from "../plugins/agent-memory/search";
 import { useScratchDir } from "./agent-memory-helpers";
 
@@ -117,7 +117,7 @@ test("listSessions filters by title, directory and dates and orders by recent ac
 
 test("status reports counts and handles missing spool and log", () => {
   const info = status(db);
-  expect(info).toMatchObject({ schemaVersion: 6, sessions: 2, messages: 7, spoolBacklog: 0, lastError: null, lastCaptureAt: null });
+  expect(info).toMatchObject({ schemaVersion: SCHEMA_VERSION, sessions: 2, messages: 7, spoolBacklog: 0, lastError: null, lastCaptureAt: null });
   expect(info.dbBytes).toBeGreaterThan(0);
 });
 

@@ -1,7 +1,8 @@
 import { afterEach, expect, test } from "bun:test";
 import { copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { openDb, schemaVersion, upsertMessages } from "../plugins/agent-memory/db";
+import { openOpsDb } from "../plugins/agent-memory/ops-db";
+import { openDb, schemaVersion, SCHEMA_VERSION, upsertMessages } from "../plugins/agent-memory/db";
 import { chunkMessages, distillSession, parseDistillJson, registerDistill, type DistillDeps, type StoredRow } from "../plugins/agent-memory/distill";
 import {
   BACKOFF_MS, distillStatusLines, distillSummary, getState, pendingSessions, resetDistillWarning, takeDistillWarning,
@@ -78,7 +79,8 @@ function fakeDeps(replies: Array<string | Error | ((prompt: string) => string)>,
 
 const query = <T = any>(sql: string, ...params: any[]) => { const db = openDb(); try { return db.query(sql).all(...params) as T[]; } finally { db.close(); } };
 const state = (sid: string) => { const db = openDb(); try { return getState(db, sid); } finally { db.close(); } };
-const logRows = () => query("SELECT * FROM distill_log ORDER BY id");
+const opsQuery = <T = any>(sql: string) => { const db = openOpsDb(); try { return db.query(sql).all() as T[]; } finally { db.close(); } };
+const logRows = () => opsQuery("SELECT * FROM distill_log ORDER BY id");
 const episodeCount = () => query<{ n: number }>("SELECT COUNT(*) n FROM episodes")[0].n;
 
 // ---- parsing, chunking, prompt -----------------------------------------------------------------
@@ -304,7 +306,7 @@ test("invalid facts are dropped and logged: no source, assistant-cited decision,
   const rejected = logRows().map((r) => r.facts_rejected_n);
   expect(rejected).toEqual([2, 2, 2, 2]);
   expect(JSON.parse(logRows()[0].rejections_json)[0]).toMatchObject({ kind: "knowledge", verdict: "reject", reason: "missing_source" });
-  expect(distillSummary(openDb()).factsRejectedWeek).toBe(8);
+  expect(distillSummary(openDb(), openOpsDb()).factsRejectedWeek).toBe(8);
 });
 
 test("a decision with a valid user source is written, logged with the distiller as actor and indexed", async () => {
@@ -707,7 +709,7 @@ test("recall finds episodes through Haiku's terms and ranks them above facts and
   expect(text).toContain('episode [');
   expect(text).toContain('"Gerrit SSH port blocked"');
   expect(text.indexOf("episode [")).toBeLessThan(text.indexOf("assistant in"));
-  const logged = query("SELECT hit_ids_json, hits_json FROM injection_log WHERE hits_json IS NOT NULL ORDER BY id DESC LIMIT 1")[0];
+  const logged = opsQuery("SELECT hit_ids_json, hits_json FROM injection_log WHERE hits_json IS NOT NULL ORDER BY id DESC LIMIT 1")[0];
   expect(JSON.parse(logged.hit_ids_json)[0]).toMatch(/^episode:\d+$/);
   expect(JSON.parse(logged.hits_json)[0].episode.title).toBe("Gerrit SSH port blocked");
 });
@@ -738,7 +740,7 @@ test("a v4 database copy migrates to v5, keeps its data and gets working episode
   const db = openDb();
   upsertMessages(db, { id: "s", title: "Old" }, [{ id: "m", role: "user", ts: 1, text: "keep me" }, { id: "m2", role: "assistant", ts: 2, text: "me too" }]);
   db.run("DROP TRIGGER episodes_ai; DROP TRIGGER episodes_ad; DROP TRIGGER episodes_au");
-  db.run("DROP TABLE episodes_fts; DROP TABLE episodes; DROP TABLE distill_state; DROP TABLE distill_log");
+  db.run("DROP TABLE episodes_fts; DROP TABLE episodes; DROP TABLE distill_state");
   db.query("UPDATE meta SET value='4' WHERE key='schema_version'").run();
   db.run("PRAGMA wal_checkpoint(TRUNCATE)");
   db.close();
@@ -747,7 +749,7 @@ test("a v4 database copy migrates to v5, keeps its data and gets working episode
   copyFileSync(join(scratch.dir(), "memory.db"), copy);
 
   const migrated = openDb(copy);
-  expect(schemaVersion(migrated)).toBe(6);
+  expect(schemaVersion(migrated)).toBe(SCHEMA_VERSION);
   expect((migrated.query("SELECT COUNT(*) n FROM messages").get() as any).n).toBe(2);
   migrated.run("INSERT INTO episodes(session_id, title, summary, keywords, from_seq, to_seq, created_at, fts_text, key) VALUES ('s','T','S','k',1,2,1,'zebra','k1')");
   expect(searchEpisodes(migrated, { terms: ["zebra"] })).toHaveLength(1);
@@ -755,7 +757,7 @@ test("a v4 database copy migrates to v5, keeps its data and gets working episode
   expect(searchEpisodes(migrated, { terms: ["zebra"] })).toHaveLength(0);
   expect(pendingSessions(migrated, Date.now() + 10, { maxAgeMs: 1e15 })).toHaveLength(1);
   migrated.close();
-  expect(schemaVersion(openDb(copy))).toBe(6);
+  expect(schemaVersion(openDb(copy))).toBe(SCHEMA_VERSION);
 });
 
 test("episode scores are aligned to the message index so a small episodes index is not filtered out", () => {

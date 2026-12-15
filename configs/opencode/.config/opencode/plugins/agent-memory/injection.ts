@@ -1,5 +1,7 @@
 import type { Database } from "bun:sqlite";
 import { RECALL_KEY } from "./gate";
+import { logLine } from "./log";
+import { writeOps } from "./ops-db";
 import type { Hit } from "./search";
 
 export { RECALL_KEY };
@@ -92,29 +94,40 @@ function oneLine(text: string): string {
   return text.replace(/\s+/g, " ").replaceAll('"', "'").slice(0, 80);
 }
 
-export function insertRun(db: Database, run: RunRecord) {
+// A failed log write is logged and swallowed: it must never fail a recall run.
+export function insertRun(run: RunRecord) {
   const json = (value: unknown) => (value === undefined || value === null ? null : JSON.stringify(value));
-  db.query(`
+  writeOps("injection_log write", (db) => db.query(`
     INSERT INTO injection_log(session_id, message_id, trigger, started_at, landed_at, haiku_ms, search_ms, total_ms,
       skipped_reason, query_json, hit_ids_json, kept_ids_json, new_ids_json, hits_json, injected_chars, landed_before_turn_end, error)
     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `).run(run.sessionId, run.messageId, run.trigger, run.startedAt, run.landedAt, run.haikuMs, run.searchMs, run.totalMs,
     run.skippedReason, json(run.query), json(run.hitIds), json(run.keptIds), json(run.newIds), json(run.hits),
-    run.injectedChars, run.landedBeforeTurnEnd === null ? null : Number(run.landedBeforeTurnEnd), run.error);
+    run.injectedChars, run.landedBeforeTurnEnd === null ? null : Number(run.landedBeforeTurnEnd), run.error));
 }
 
-// Every hit that any landed entry of this session contained.
-export function shownIds(db: Database, sessionId: string): Set<string> {
-  const rows = db.query("SELECT hit_ids_json FROM injection_log WHERE session_id = ? AND landed_at IS NOT NULL AND hit_ids_json IS NOT NULL")
-    .all(sessionId) as Array<{ hit_ids_json: string }>;
-  return new Set(rows.flatMap((row) => JSON.parse(row.hit_ids_json) as string[]));
+// Every hit that any landed entry of this session contained. The log is optional: without it nothing counts as shown.
+export function shownIds(ops: Database | undefined, sessionId: string): Set<string> {
+  try {
+    const rows = ops?.query("SELECT hit_ids_json FROM injection_log WHERE session_id = ? AND landed_at IS NOT NULL AND hit_ids_json IS NOT NULL")
+      .all(sessionId) as Array<{ hit_ids_json: string }> | undefined;
+    return new Set((rows ?? []).flatMap((row) => JSON.parse(row.hit_ids_json) as string[]));
+  } catch (error) {
+    logLine("ERROR", `injection_log read failed: ${String(error)}`);
+    return new Set();
+  }
 }
 
-// The entry the session currently has, rebuilt from the log after a restart.
-export function lastEntryHits(db: Database, sessionId: string): StoredHit[] {
-  const row = db.query("SELECT hits_json FROM injection_log WHERE session_id = ? AND landed_at IS NOT NULL AND hits_json IS NOT NULL ORDER BY id DESC LIMIT 1")
-    .get(sessionId) as { hits_json: string } | null;
-  return row ? (JSON.parse(row.hits_json) as StoredHit[]) : [];
+// The entry the session currently has, rebuilt from the log after a restart. A missing log or a pruned row means no entry.
+export function lastEntryHits(ops: Database | undefined, sessionId: string): StoredHit[] {
+  try {
+    const row = ops?.query("SELECT hits_json FROM injection_log WHERE session_id = ? AND landed_at IS NOT NULL AND hits_json IS NOT NULL ORDER BY id DESC LIMIT 1")
+      .get(sessionId) as { hits_json: string } | null | undefined;
+    return row ? (JSON.parse(row.hits_json) as StoredHit[]) : [];
+  } catch (error) {
+    logLine("ERROR", `injection_log read failed: ${String(error)}`);
+    return [];
+  }
 }
 
 export interface LogRow {
@@ -138,8 +151,8 @@ export interface LogRow {
   error: string | null;
 }
 
-export function recentRuns(db: Database, limit: number): LogRow[] {
-  if (!hasInjectionLog(db)) return [];
+export function recentRuns(db: Database | undefined, limit: number): LogRow[] {
+  if (!db || !hasInjectionLog(db)) return [];
   return db.query("SELECT * FROM injection_log ORDER BY id DESC LIMIT ?").all(limit) as LogRow[];
 }
 
@@ -154,9 +167,9 @@ export interface LatencyStats {
 }
 
 // Latency covers the runs that called the LLM and landed an entry: that is the delay a user can feel.
-export function latencyStats(db: Database, sample = 500): LatencyStats {
+export function latencyStats(db: Database | undefined, sample = 500): LatencyStats {
   const empty = { runs: 0, avgMs: null, p95Ms: null, under1s: 0, between1and2s: 0, over2s: 0, landedBeforeTurnEndPct: null };
-  if (!hasInjectionLog(db)) return empty;
+  if (!db || !hasInjectionLog(db)) return empty;
   const rows = db.query(`
     SELECT total_ms, landed_before_turn_end FROM injection_log
     WHERE haiku_ms IS NOT NULL AND landed_at IS NOT NULL AND total_ms IS NOT NULL
@@ -180,8 +193,8 @@ export function recallEnabled(): boolean {
   return !["false", "0", "no"].includes(process.env.AGENT_MEMORY_RECALL?.trim().toLowerCase() ?? "");
 }
 
-export function recallStatusLines(db: Database): string[] {
-  if (!hasInjectionLog(db)) return ["recall: injection log unavailable (schema older than v2)"];
+export function recallStatusLines(db: Database | undefined): string[] {
+  if (!db || !hasInjectionLog(db)) return ["recall: injection log unavailable (ops.db missing or unreadable)"];
   const stats = latencyStats(db);
   const lines = [
     `recall: ${recallEnabled() ? "enabled" : "disabled (AGENT_MEMORY_RECALL)"}`,

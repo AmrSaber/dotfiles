@@ -2,7 +2,8 @@ process.env.AGENT_MEMORY_SLOW_MS = "1000";
 process.env.AGENT_MEMORY_LIMIT_MS = "2000";
 import { afterEach, beforeEach, expect, test } from "bun:test";
 import { join } from "node:path";
-import { openDb, schemaVersion, upsertMessages } from "../plugins/agent-memory/db";
+import { openOpsDb } from "../plugins/agent-memory/ops-db";
+import { openDb, schemaVersion, SCHEMA_VERSION, upsertMessages } from "../plugins/agent-memory/db";
 import { cheapTerms, gateReason } from "../plugins/agent-memory/gate";
 import { buildPrompt, parseRecallJson } from "../plugins/agent-memory/haiku";
 import { latencyStats, recentRuns, renderBlock, selectHits, type StoredHit } from "../plugins/agent-memory/injection";
@@ -110,30 +111,18 @@ test("kept ids are validated against the stored list: unknown ids are ignored an
 
 // ---- schema ----------------------------------------------------------------------------------
 
-test("v1 and v2 databases migrate to v4 idempotently and keep their data", () => {
+test("v1 and v2 databases migrate to the current version idempotently and keep their data", () => {
   const db = openDb();
   upsertMessages(db, { id: "s1", title: "Old" }, [{ id: "m1", role: "user", ts: 1, text: "keep me" }]);
-  db.run("DROP TABLE injection_log; DROP TABLE session_flags");
+  db.run("DROP TABLE session_flags");
   db.query("UPDATE meta SET value='1' WHERE key='schema_version'").run();
   db.close();
   const migrated = openDb();
-  expect(schemaVersion(migrated)).toBe(6);
+  expect(schemaVersion(migrated)).toBe(SCHEMA_VERSION);
   expect((migrated.query("SELECT COUNT(*) AS n FROM messages").get() as any).n).toBe(1);
-  expect(migrated.query("SELECT COUNT(*) AS n FROM injection_log").get()).toEqual({ n: 0 });
+  expect(migrated.query("SELECT COUNT(*) AS n FROM session_flags").get()).toEqual({ n: 0 });
   migrated.close();
-
-  // A database that stopped at v2 has an injection_log without the keep columns.
-  const v2 = openDb();
-  v2.run("DROP TABLE injection_log");
-  v2.run("CREATE TABLE injection_log (id INTEGER PRIMARY KEY, session_id TEXT NOT NULL, message_id TEXT, trigger TEXT NOT NULL, started_at INTEGER NOT NULL, landed_at INTEGER, haiku_ms INTEGER, search_ms INTEGER, total_ms INTEGER, skipped_reason TEXT, query_json TEXT, hit_ids_json TEXT, injected_chars INTEGER NOT NULL DEFAULT 0, landed_before_turn_end INTEGER, error TEXT)");
-  v2.run("INSERT INTO injection_log(session_id, trigger, started_at) VALUES ('s','prompt',1)");
-  v2.query("UPDATE meta SET value='2' WHERE key='schema_version'").run();
-  v2.close();
-  const upgraded = openDb();
-  expect(schemaVersion(upgraded)).toBe(6);
-  expect(upgraded.query("SELECT kept_ids_json, hits_json FROM injection_log").get()).toEqual({ kept_ids_json: null, hits_json: null });
-  upgraded.close();
-  expect(schemaVersion(openDb())).toBe(6);
+  expect(schemaVersion(openDb())).toBe(SCHEMA_VERSION);
 });
 
 // ---- the worker, end to end with a fake context ----------------------------------------------
@@ -231,7 +220,7 @@ async function waitFor(check: () => boolean, ms = 2000) {
   }
 }
 
-const rows = () => { const db = openDb(); const r = recentRuns(db, 100).reverse(); db.close(); return r; };
+const rows = () => { const db = openOpsDb(); const r = recentRuns(db, 100).reverse(); db.close(); return r; };
 // Cheap-path rows appear whenever a test calls the context hook, so count worker runs only.
 const workerRows = () => rows().filter((r) => r.trigger !== "cheap");
 const waitRows = (n: number) => waitFor(() => workerRows().length >= n);
@@ -551,7 +540,7 @@ test("latency policy: under 1 s no warning, 1-2 s a mild one, over 2 s a stronge
   const fast = await run(300);
   expect(fast.context("ses_now").some((t: string) => t.startsWith("<memory-warning>"))).toBe(false);
   await cleanups.pop()!();
-  openDb().run("DELETE FROM injection_log");
+  { const ops = openOpsDb(); ops.run("DELETE FROM injection_log"); ops.close(); }
 
   const slow = await run(1500);
   const slowParts = slow.context("ses_now");
@@ -559,7 +548,7 @@ test("latency policy: under 1 s no warning, 1-2 s a mild one, over 2 s a stronge
   expect(slowParts.join("\n")).toContain("above the 1000 ms target");
   expect(slow.context("ses_now").some((t: string) => t.startsWith("<memory-warning>"))).toBe(false);
   await cleanups.pop()!();
-  openDb().run("DELETE FROM injection_log");
+  { const ops = openOpsDb(); ops.run("DELETE FROM injection_log"); ops.close(); }
 
   // A second slow run in the same session stays quiet; only a worse level warns again.
   const again = fakeContext();
@@ -578,7 +567,7 @@ test("latency policy: under 1 s no warning, 1-2 s a mild one, over 2 s a stronge
   await waitRows(3);
   expect(again.context("s2").join("\n")).toContain("over the 2000 ms limit");
   await cleanups.pop()!();
-  openDb().run("DELETE FROM injection_log");
+  { const ops = openOpsDb(); ops.run("DELETE FROM injection_log"); ops.close(); }
 
   const over = await run(2600);
   expect(over.context("ses_now").join("\n")).toContain("over the 2000 ms limit");
@@ -733,7 +722,7 @@ test("a subagent inherits the parent's opt-out unless it has its own flag", asyn
 // ---- statistics ------------------------------------------------------------------------------
 
 test("latency stats cover avg, p95, buckets and landed-before-turn-end", () => {
-  const db = openDb();
+  const db = openOpsDb();
   const insert = db.query("INSERT INTO injection_log(session_id, trigger, started_at, landed_at, haiku_ms, total_ms, landed_before_turn_end) VALUES ('s','prompt',1,2,1,?,?)");
   for (const [ms, landed] of [[500, 1], [900, 1], [1500, 0], [2500, 1]]) insert.run(ms, landed);
   const stats = latencyStats(db);
@@ -744,6 +733,7 @@ test("latency stats cover avg, p95, buckets and landed-before-turn-end", () => {
 test("memory_status shows recall health", async () => {
   const { registerTools } = await import("../plugins/agent-memory/tools");
   seedPast();
+  openOpsDb().close();
   const added: any[] = [];
   await registerTools({ tool: { transform: async (cb: any) => { cb({ namespace: () => {}, add: (t: any) => added.push(t) }); return { dispose: async () => {} }; } } } as any);
   const out = (await added.find((t) => t.name === "memory_status").execute({}, {})).content as string;

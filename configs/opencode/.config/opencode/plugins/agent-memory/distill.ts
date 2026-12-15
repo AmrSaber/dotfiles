@@ -173,7 +173,7 @@ async function runIteration(db: Database, deps: DistillDeps, sessionID: string, 
       if (!options.dryRun) {
         const after = recordFailure(db, sessionID, message, now());
         if (after.status === "failed") stageDistillWarning(sessionID, message, CLI_PATH);
-        insertLog(db, { ...logBase(sessionID, chunk, started, now()), error: message });
+        insertLog({ ...logBase(sessionID, chunk, started, now()), error: message });
       }
       total.status = "failed";
       total.reason = message;
@@ -184,7 +184,7 @@ async function runIteration(db: Database, deps: DistillDeps, sessionID: string, 
     total.episodes += result.episodes.length;
     total.factsWritten += result.facts.filter((fact) => fact.verdict === "write").length;
     total.factsRejected += result.facts.filter((fact) => fact.verdict === "reject").length;
-    if (!options.dryRun) insertLog(db, { ...logBase(sessionID, chunk, started, now()), ...logStats(result) });
+    if (!options.dryRun) insertLog({ ...logBase(sessionID, chunk, started, now()), ...logStats(result) });
   }
   return true;
 }

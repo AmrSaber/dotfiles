@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import { existsSync, mkdirSync, readFileSync, statSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { openDb, schemaVersion } from "../plugins/agent-memory/db";
+import { openDb, schemaVersion, SCHEMA_VERSION } from "../plugins/agent-memory/db";
 import { chunkBody, factsDirectory, listFacts, parseFrontMatter, searchFacts, CHUNK_CHARS } from "../plugins/agent-memory/facts";
 import { agentInstructions, FACTS_RULES, renderCatalogue } from "../plugins/agent-memory/facts-rules";
 import { writeFact } from "../plugins/agent-memory/facts-write";
@@ -337,13 +337,13 @@ test("a v5 database migrates to v6: the fact tables go, messages and episodes st
   db.query("UPDATE meta SET value='5' WHERE key='schema_version'").run();
   db.close();
   const migrated = openDb();
-  expect(schemaVersion(migrated)).toBe(6);
+  expect(schemaVersion(migrated)).toBe(SCHEMA_VERSION);
   const names = (migrated.query("SELECT name FROM sqlite_master").all() as any[]).map((row) => row.name);
   expect(names.filter((name) => name.startsWith("fact_"))).toEqual([]);
   expect((migrated.query("SELECT COUNT(*) n FROM messages").get() as any).n).toBe(1);
   expect((migrated.query("SELECT COUNT(*) n FROM episodes").get() as any).n).toBe(1);
   migrated.close();
-  expect(schemaVersion(openDb())).toBe(6);
+  expect(schemaVersion(openDb())).toBe(SCHEMA_VERSION);
 });
 
 test("a distiller append that restates existing text is rejected, but the same text from an agent goes through", async () => {

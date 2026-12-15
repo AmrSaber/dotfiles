@@ -1,10 +1,11 @@
 import { Database } from "bun:sqlite";
 import { existsSync, mkdirSync } from "node:fs";
-import { dirname } from "node:path";
+import { dirname, join } from "node:path";
+import { moveLogsToOps } from "./ops-db";
 import { dbPath } from "./paths";
 import { expandIdentifiers, redact, type ToolRef } from "./text";
 
-export const SCHEMA_VERSION = 6;
+export const SCHEMA_VERSION = 7;
 
 export interface SessionInput {
   id: string;
@@ -36,6 +37,8 @@ export function openDb(path = dbPath(), options: { readonly?: boolean } = {}): D
   db.run("PRAGMA synchronous = NORMAL");
   db.run("PRAGMA foreign_keys = ON");
   migrate(db);
+  // Runs on every open until the old log tables are gone, so rows an older process still wrote there get copied.
+  moveLogsToOps(db, join(dirname(path), "ops.db"));
   return db;
 }
 
@@ -51,7 +54,7 @@ export function schemaVersion(db: Database): number {
 }
 
 function migrate(db: Database) {
-  const migrations: Array<(db: Database) => void> = [migrateV1, migrateV2, migrateV3, migrateV4, migrateV5, migrateV6];
+  const migrations: Array<(db: Database) => void> = [migrateV1, migrateV2, migrateV3, migrateV4, migrateV5, migrateV6, migrateV7];
   // IMMEDIATE so two processes opening a fresh DB cannot both create the schema.
   db.transaction(() => {
     for (let version = schemaVersion(db); version < migrations.length; version++) {
@@ -105,26 +108,9 @@ function migrateV1(db: Database) {
   `);
 }
 
+// The v2 injection log moved to ops.db in v7; a fresh database no longer creates it.
 function migrateV2(db: Database) {
   db.run(`
-    CREATE TABLE IF NOT EXISTS injection_log (
-      id INTEGER PRIMARY KEY,
-      session_id TEXT NOT NULL,
-      message_id TEXT,
-      trigger TEXT NOT NULL,
-      started_at INTEGER NOT NULL,
-      landed_at INTEGER,
-      haiku_ms INTEGER,
-      search_ms INTEGER,
-      total_ms INTEGER,
-      skipped_reason TEXT,
-      query_json TEXT,
-      hit_ids_json TEXT,
-      injected_chars INTEGER NOT NULL DEFAULT 0,
-      landed_before_turn_end INTEGER,
-      error TEXT
-    );
-    CREATE INDEX IF NOT EXISTS injection_log_session_idx ON injection_log(session_id, id);
     CREATE TABLE IF NOT EXISTS session_flags (
       session_id TEXT PRIMARY KEY,
       recall INTEGER NOT NULL,
@@ -133,16 +119,14 @@ function migrateV2(db: Database) {
   `);
 }
 
-// Keep and new hit IDs record what each run carried over; hits_json is the full entry so a restart can rebuild it.
-function migrateV3(db: Database) {
-  for (const column of ["kept_ids_json", "new_ids_json", "hits_json"]) db.run(`ALTER TABLE injection_log ADD COLUMN ${column} TEXT`);
-}
+// The injection log's keep columns belong to ops.db now (its schema has them from the start).
+function migrateV3(_db: Database) {}
 
 // Facts index tables. They are gone from v6 (the facts are searched in the Markdown files), but a fresh database
 // still runs this step so every version number keeps its meaning; v6 then drops them.
 function migrateV4(_db: Database) {}
 
-// Distiller state: a per-session watermark, the episodes it wrote, and one log row per chunk run.
+// Distiller state: a per-session watermark and the episodes it wrote. The per-chunk log lives in ops.db.
 function migrateV5(db: Database) {
   db.run(`
     CREATE TABLE IF NOT EXISTS distill_state (
@@ -185,22 +169,6 @@ function migrateV5(db: Database) {
       INSERT INTO episodes_fts(episodes_fts, rowid, fts_text) VALUES ('delete', old.id, old.fts_text);
       INSERT INTO episodes_fts(rowid, fts_text) VALUES (new.id, new.fts_text);
     END;
-    CREATE TABLE IF NOT EXISTS distill_log (
-      id INTEGER PRIMARY KEY,
-      session_id TEXT NOT NULL,
-      from_seq INTEGER,
-      to_seq INTEGER,
-      started_at INTEGER NOT NULL,
-      ms INTEGER,
-      haiku_ms INTEGER,
-      episodes_n INTEGER NOT NULL DEFAULT 0,
-      facts_written_n INTEGER NOT NULL DEFAULT 0,
-      facts_rejected_n INTEGER NOT NULL DEFAULT 0,
-      facts_by_kind_json TEXT,
-      rejections_json TEXT,
-      error TEXT
-    );
-    CREATE INDEX IF NOT EXISTS distill_log_session_idx ON distill_log(session_id, id);
   `);
 }
 
@@ -215,6 +183,10 @@ function migrateV6(db: Database) {
     DROP TABLE IF EXISTS fact_files;
   `);
 }
+
+// injection_log and distill_log live in ops.db. This step only marks the version: moveLogsToOps copies and drops
+// the old tables on open, because it must also handle old tables that reappear while an older process runs.
+function migrateV7(_db: Database) {}
 
 export function upsertSession(db: Database, session: SessionInput) {
   db.query(`

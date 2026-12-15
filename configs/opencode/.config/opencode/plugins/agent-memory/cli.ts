@@ -2,7 +2,7 @@
 // Usage: bun plugins/agent-memory/cli.ts <command> [options]. Run without arguments for help.
 import { parseArgs } from "node:util";
 import { mkdirSync, existsSync, unlinkSync } from "node:fs";
-import { dirname, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { backfillFromOpencode, backfillFromPalace, defaultOpencodeDb, defaultPalaceDb } from "./backfill";
 import { openDb, reindex, schemaVersion, SCHEMA_VERSION } from "./db";
 import { dbPath } from "./paths";
@@ -10,7 +10,8 @@ import { context, getMessage, listSessions, parseTime, search, spoolBacklog, sta
 import { lastError } from "./log";
 import { latencyStats, recentRuns } from "./injection";
 import { distillSession, type SessionResult } from "./distill";
-import { distillSummary, pendingSessions, recentLog } from "./distill-state";
+import { distillSummary, pendingSessions } from "./distill-state";
+import { closeOps, openOpsDb, OPS_SCHEMA_VERSION, opsReader, opsSchemaVersion, opsStatus, pruneOps, retentionDays } from "./ops-db";
 import { listEpisodes } from "./episodes";
 import { factsDirectory } from "./facts";
 import { factsWriteLogPath } from "./paths";
@@ -28,19 +29,21 @@ const HELP = `agent-memory CLI
   backfill --from-opencode [--source PATH] | --from-palace [--source PATH]   (both flags allowed)
   backup <dest>
   injections [--limit N] [--json]   recent recall runs and latency stats
+  ops status [--json]   row counts, oldest and newest row and file size of ops.db (the run logs)
+  ops prune [--days N]   delete run-log rows older than N days (default: AGENT_MEMORY_OPS_RETENTION_DAYS or 90; 0 keeps all)
   distill [--session ID] [--all-pending] [--dry-run] [--force]   run the distiller (dry-run shows proposals and verdicts, writes nothing)
   episodes [--session ID] [--limit N] [--json]
   facts-log [--limit N] [--json]   recent automatic and manual fact writes
   reindex
   doctor [--json]
 
-Global: --db PATH  use this database instead of ~/.agent-memory/memory.db`;
+Global: --db PATH  use this database instead of ~/.agent-memory/memory.db (ops.db is looked up beside it)`;
 
 const options = {
   db: { type: "string" }, json: { type: "boolean" }, all: { type: "boolean" },
   session: { type: "string", multiple: true }, exclude: { type: "string" }, role: { type: "string", multiple: true },
   since: { type: "string" }, before: { type: "string" }, directory: { type: "string" }, title: { type: "string" },
-  limit: { type: "string" }, offset: { type: "string" }, cap: { type: "string" }, length: { type: "string" },
+  limit: { type: "string" }, days: { type: "string" }, offset: { type: "string" }, cap: { type: "string" }, length: { type: "string" },
   direction: { type: "string" }, count: { type: "string" },
   "dry-run": { type: "boolean" }, "all-pending": { type: "boolean" }, force: { type: "boolean" },
   "from-opencode": { type: "boolean" }, "from-palace": { type: "boolean" }, source: { type: "string" },
@@ -112,7 +115,8 @@ async function main() {
       return;
     }
     case "injections": {
-      const db = readDb(path);
+      const db = opsReader(opsPathFor(path));
+      if (!db) return fail(`ops database not found or unreadable: ${opsPathFor(path)}`);
       const rows = recentRuns(db, num(values.limit) ?? 20);
       const stats = latencyStats(db);
       out({ stats, rows }, () => [
@@ -123,6 +127,7 @@ async function main() {
       ].join("\n"));
       return;
     }
+    case "ops": return runOps(path, rest[0], num(values.days), values.json ?? false);
     case "distill": return runDistill(path, values);
     case "episodes": {
       const episodes = listEpisodes(readDb(path), { sessionId: values.session?.[0], limit: num(values.limit) });
@@ -139,6 +144,35 @@ async function main() {
       console.log(HELP);
       if (command) process.exitCode = 1;
   }
+}
+
+function runOps(path: string, action: string | undefined, days: number | undefined, json: boolean) {
+  const opsPath = opsPathFor(path);
+  if (action === "status") {
+    const db = opsReader(opsPath);
+    if (!db) return fail(`ops database not found or unreadable: ${opsPath}`);
+    const info = opsStatus(db, opsPath);
+    db.close();
+    const when = (ms: number | null) => (ms === null ? "-" : iso(ms));
+    console.log(json ? JSON.stringify(info, null, 2) : [
+      `${info.path}: schema v${info.schemaVersion}, ${(info.bytes / 1_048_576).toFixed(2)} MiB, retention ${info.retentionDays ? `${info.retentionDays} days` : "off"}`,
+      ...Object.entries(info.tables).map(([name, t]) => `${name}: ${t.rows} rows, oldest ${when(t.oldest)}, newest ${when(t.newest)}`),
+    ].join("\n"));
+    return;
+  }
+  if (action === "prune") {
+    if (days !== undefined && !(days >= 0)) return fail("--days must be a number of 0 or more");
+    if (!existsSync(opsPath)) return fail(`ops database not found: ${opsPath}`);
+    const db = openOpsDb(opsPath);
+    const result = pruneOps(db, { days });
+    db.close();
+    const used = days ?? retentionDays();
+    console.log(json ? JSON.stringify({ days: used, ...result }, null, 2)
+      : used > 0 ? `deleted ${result.injection} injection_log and ${result.distill} distill_log rows older than ${used} days${result.vacuumed ? " (vacuumed)" : ""}`
+      : "retention is off (0 days): nothing deleted");
+    return;
+  }
+  fail("usage: ops status | ops prune [--days N]");
 }
 
 async function runDistill(path: string, values: { session?: string[]; "all-pending"?: boolean; "dry-run"?: boolean; force?: boolean; json?: boolean }) {
@@ -165,6 +199,7 @@ async function runDistill(path: string, values: { session?: string[]; "all-pendi
     }
   }
   if (values.json) console.log(JSON.stringify(results, null, 2));
+  closeOps();
 }
 
 function readFactsLog(limit: number): any[] {
@@ -209,17 +244,17 @@ function doctor(path: string, json: boolean) {
     }
     db.close();
   }
+  const ops = opsReader(opsPathFor(path));
+  checks.push(opsCheck(ops, opsPathFor(path)));
   if (existsSync(path)) {
-    const db = readDb(path);
-    const stats = latencyStats(db);
-    const recent = recentRuns(db, 20);
+    const stats = latencyStats(ops);
+    const recent = recentRuns(ops, 20);
     const failures = recent.filter((row) => row.error).length;
-    checks.push({ name: "recall", ok: failures < 3, detail: `${recentRuns(db, 1).length ? `${stats.runs} landed runs, p95 ${stats.p95Ms ?? "-"} ms, ${failures}/${recent.length} recent runs failed` : "no runs logged"}` });
-    db.close();
+    checks.push({ name: "recall", ok: failures < 3, detail: `${recent.length ? `${stats.runs} landed runs, p95 ${stats.p95Ms ?? "-"} ms, ${failures}/${recent.length} recent runs failed` : "no runs logged"}` });
   }
   if (existsSync(path)) {
     const db = readDb(path);
-    const summary = distillSummary(db);
+    const summary = distillSummary(db, ops);
     checks.push({
       name: "distiller", ok: summary.failed.length === 0,
       detail: `${summary.episodes} episodes, backlog ${summary.backlog}, ${summary.retrying} retrying, ${summary.failed.length} failed` +
@@ -228,6 +263,7 @@ function doctor(path: string, json: boolean) {
     });
     db.close();
   }
+  ops?.close();
   const backlog = spoolBacklog();
   checks.push({ name: "spool backlog", ok: backlog === 0, detail: String(backlog) });
   const error = lastError();
@@ -236,6 +272,22 @@ function doctor(path: string, json: boolean) {
   else for (const check of checks) console.log(`${check.ok ? "ok  " : "FAIL"} ${check.name}: ${check.detail}`);
   if (checks.some((check) => !check.ok && check.name !== "last logged error")) process.exitCode = 1;
 }
+
+function opsCheck(ops: ReturnType<typeof opsReader>, path: string) {
+  const name = "ops db";
+  if (!ops) return { name, ok: false, detail: existsSync(path) ? `${path} cannot be read (the plugin moves a corrupt file aside on its next write)` : `${path} does not exist (the plugin creates it on start)` };
+  try {
+    const integrity = (ops.query("PRAGMA integrity_check").all() as Array<{ integrity_check: string }>).map((r) => r.integrity_check).join(", ");
+    const version = opsSchemaVersion(ops);
+    const rows = (table: string) => (ops.query(`SELECT COUNT(*) AS n FROM ${table}`).get() as { n: number }).n;
+    const ok = integrity === "ok" && version === OPS_SCHEMA_VERSION;
+    return { name, ok, detail: `integrity ${integrity}, schema ${version} (expected ${OPS_SCHEMA_VERSION}), ${rows("injection_log")} injection_log + ${rows("distill_log")} distill_log rows` };
+  } catch (error) {
+    return { name, ok: false, detail: String(error) };
+  }
+}
+
+const opsPathFor = (memoryPath: string) => join(dirname(memoryPath), "ops.db");
 
 function readDb(path: string) {
   if (!existsSync(path)) {

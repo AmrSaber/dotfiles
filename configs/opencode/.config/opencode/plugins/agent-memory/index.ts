@@ -4,12 +4,15 @@ import { registerDistill } from "./distill";
 import { factsDirectory, listFacts } from "./facts";
 import { agentInstructions, renderCatalogue } from "./facts-rules";
 import { logLine } from "./log";
+import { closeOps, startOpsRetention } from "./ops-db";
 import { registerRecall } from "./recall";
 import { registerTools } from "./tools";
 
 export async function registerAgentMemory(ctx: Plugin.Context): Promise<() => Promise<void>> {
   const cleanups: Array<() => Promise<void>> = [];
   try {
+    const stopRetention = startOpsRetention();
+    cleanups.push(async () => { stopRetention(); closeOps(); });
     cleanups.push(await registerCapture(ctx));
     cleanups.push(await registerRecall(ctx));
     const distill = await registerDistill(ctx);

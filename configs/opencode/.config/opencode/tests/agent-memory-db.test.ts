@@ -15,7 +15,7 @@ test("opening creates the current schema with the required pragmas and is repeat
   for (const name of ["meta", "sessions", "messages", "messages_fts", "messages_ai", "messages_au", "messages_ad"]) expect(names).toContain(name);
   db.close();
   const again = openDb();
-  expect(getMeta(again, "schema_version")).toBe("6");
+  expect(getMeta(again, "schema_version")).toBe(String(SCHEMA_VERSION));
   again.close();
 });
 

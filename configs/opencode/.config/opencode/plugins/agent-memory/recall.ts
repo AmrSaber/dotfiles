@@ -15,6 +15,7 @@ import {
   type RunRecord, type StoredHit,
 } from "./injection";
 import { logLine } from "./log";
+import { opsHandle } from "./ops-db";
 import { resolveFastModel } from "./model";
 import { search, type Hit } from "./search";
 import { fromAssistantParts } from "./text";
@@ -179,7 +180,7 @@ export async function registerRecall(ctx: Plugin.Context, options: RecallOptions
       if (job.kind === "prompt") stageSlowWarning(state, record.totalMs);
     }
     trackFailures(state, outcome.failure);
-    logRun(record);
+    insertRun(record);
   }
 
   async function pipeline(sessionID: string, state: SessionState, job: Job): Promise<Outcome> {
@@ -228,7 +229,7 @@ export async function registerRecall(ctx: Plugin.Context, options: RecallOptions
         .sort((a, b) => a.score - b.score).slice(0, CANDIDATES);
       searchMs = now() - searchStart;
       if (isStale(state, job)) return { haikuMs, searchMs, query, skippedReason: "superseded" };
-      const taken = new Set([...shownIds(reader(), sessionID), ...kept.map((hit) => hit.messageId)]);
+      const taken = new Set([...shownIds(opsHandle(), sessionID), ...kept.map((hit) => hit.messageId)]);
       const relevant = selectHits(hits);
       candidates = relevant.length;
       fresh = relevant.filter((hit) => !taken.has(hit.messageId)).map(toStored);
@@ -337,7 +338,7 @@ export async function registerRecall(ctx: Plugin.Context, options: RecallOptions
 
     const started = performance.now();
     const hits = search(db, { terms, excludeSession: event.sessionID, perSessionCap: 2, before: Date.now(), limit: CANDIDATES });
-    const taken = shownIds(db, event.sessionID);
+    const taken = shownIds(opsHandle(), event.sessionID);
     const chosen = selectHits(hits).filter((hit) => !taken.has(hit.messageId)).slice(0, CHEAP_HITS).map(toStored);
     const searchMs = Math.round(performance.now() - started);
     if (!chosen.length) return;
@@ -368,7 +369,7 @@ export async function registerRecall(ctx: Plugin.Context, options: RecallOptions
     } catch (error) {
       record.error = describe(error);
     }
-    logRun(record);
+    insertRun(record);
   }
 
   async function memoryCommand(sessionID: string, argument: string) {
@@ -396,7 +397,7 @@ export async function registerRecall(ctx: Plugin.Context, options: RecallOptions
     state.slowWarning = state.failureWarning = undefined;
     try {
       await removeEntry(sessionID, state);
-      logRun({
+      insertRun({
         sessionId: sessionID, messageId: null, trigger: "prompt", startedAt: now(), landedAt: now(), haikuMs: null, searchMs: null,
         totalMs: 0, skippedReason: "opted_out_removed", query: undefined, hitIds: [], keptIds: [], newIds: [], hits: [],
         injectedChars: 0, landedBeforeTurnEnd: null, error: null,
@@ -435,9 +436,7 @@ export async function registerRecall(ctx: Plugin.Context, options: RecallOptions
   function loadEntry(state: SessionState, sessionID: string) {
     if (state.entryLoaded) return;
     state.entryLoaded = true;
-    const db = readerOrUndefined();
-    if (!db) return;
-    const hits = lastEntryHits(db, sessionID);
+    const hits = lastEntryHits(opsHandle(), sessionID);
     if (hits.length) state.entry = { hits, block: renderBlock(hits).block, messageId: "" };
   }
 
@@ -463,14 +462,6 @@ export async function registerRecall(ctx: Plugin.Context, options: RecallOptions
     state.failureWarning =
       `<memory-warning>Automatic memory recall failed ${state.failures} times in a row (last error: ${failure.slice(0, 120)}). ` +
       `Tell the user once, briefly. Details: ~/.agent-memory/agent-memory.log, or run \`bun ${CLI_PATH} doctor\`.</memory-warning>`;
-  }
-
-  function logRun(record: RunRecord) {
-    try {
-      insertRun(writer(), record);
-    } catch (error) {
-      logLine("ERROR", `injection_log write failed: ${String(error)}`);
-    }
   }
 
   function reader(): Database {

@@ -1,4 +1,5 @@
 import type { Database } from "bun:sqlite";
+import { writeOps } from "./ops-db";
 
 export type DistillStatus = "ok" | "retry" | "failed" | "skipped";
 
@@ -127,17 +128,18 @@ export interface DistillLogInput {
   error: string | null;
 }
 
-export function insertLog(db: Database, row: DistillLogInput) {
-  db.query(`
+// A failed log write is logged and swallowed: it must never fail a distill run.
+export function insertLog(row: DistillLogInput) {
+  writeOps("distill_log write", (db) => db.query(`
     INSERT INTO distill_log(session_id, from_seq, to_seq, started_at, ms, haiku_ms, episodes_n, facts_written_n, facts_rejected_n,
       facts_by_kind_json, rejections_json, error)
     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `).run(row.sessionId, row.fromSeq, row.toSeq, row.startedAt, row.ms, row.haikuMs, row.episodes, row.factsWritten, row.factsRejected,
-    JSON.stringify(row.factsByKind), JSON.stringify(row.rejections), row.error);
+    JSON.stringify(row.factsByKind), JSON.stringify(row.rejections), row.error));
 }
 
-export function recentLog(db: Database, limit: number): DistillLogRow[] {
-  if (!hasTable(db, "distill_log")) return [];
+export function recentLog(db: Database | undefined, limit: number): DistillLogRow[] {
+  if (!db || !hasTable(db, "distill_log")) return [];
   return db.query("SELECT * FROM distill_log ORDER BY id DESC LIMIT ?").all(limit) as DistillLogRow[];
 }
 
@@ -151,14 +153,16 @@ export interface DistillSummary {
   lastErrors: Array<{ at: number; sessionId: string; error: string }>;
 }
 
-export function distillSummary(db: Database, now = Date.now()): DistillSummary {
+// `db` is memory.db (state, episodes); `ops` is ops.db (the run log), which can be missing.
+export function distillSummary(db: Database, ops: Database | undefined, now = Date.now()): DistillSummary {
   if (!hasTable(db, "distill_state")) {
     return { backlog: 0, retrying: 0, failed: [], episodes: 0, factsWrittenWeek: 0, factsRejectedWeek: 0, lastErrors: [] };
   }
   const one = (sql: string, ...params: number[]) => (db.query(sql).get(...params) as { n: number | null }).n ?? 0;
-  const week = db.query(`
+  const logged = ops && hasTable(ops, "distill_log") ? ops : undefined;
+  const week = (logged?.query(`
     SELECT SUM(facts_written_n) AS written, SUM(facts_rejected_n) AS rejected FROM distill_log WHERE started_at >= ?
-  `).get(now - 7 * DAY_MS) as { written: number | null; rejected: number | null };
+  `).get(now - 7 * DAY_MS) ?? { written: null, rejected: null }) as { written: number | null; rejected: number | null };
   return {
     backlog: pendingSessions(db, now, { all: true }).length,
     retrying: one("SELECT COUNT(*) AS n FROM distill_state WHERE status = 'retry'"),
@@ -167,13 +171,13 @@ export function distillSummary(db: Database, now = Date.now()): DistillSummary {
     episodes: one("SELECT COUNT(*) AS n FROM episodes"),
     factsWrittenWeek: week.written ?? 0,
     factsRejectedWeek: week.rejected ?? 0,
-    lastErrors: (db.query("SELECT started_at, session_id, error FROM distill_log WHERE error IS NOT NULL ORDER BY id DESC LIMIT 3").all() as any[])
+    lastErrors: ((logged?.query("SELECT started_at, session_id, error FROM distill_log WHERE error IS NOT NULL ORDER BY id DESC LIMIT 3").all() ?? []) as any[])
       .map((row) => ({ at: row.started_at, sessionId: row.session_id, error: row.error })),
   };
 }
 
-export function distillStatusLines(db: Database, now = Date.now()): string[] {
-  const s = distillSummary(db, now);
+export function distillStatusLines(db: Database, ops: Database | undefined, now = Date.now()): string[] {
+  const s = distillSummary(db, ops, now);
   const lines = [
     `distill: ${distillEnabled() ? "enabled" : "disabled (AGENT_MEMORY_DISTILL)"}, ${s.episodes} episodes, backlog ${s.backlog} session(s), ` +
       `${s.retrying} retrying, ${s.failed.length} failed`,
