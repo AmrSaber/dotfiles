@@ -68,7 +68,7 @@ const HINTS: Record<string, string> = {
   source_outside_new_messages: "Cite only message ids from the NEW excerpt.",
   source_in_context_only: "Cite only message ids from the NEW excerpt, not the CONTEXT ONLY ones.",
   source_is_not_a_user_message: "A decision or preference must cite a user message.",
-  source_unrelated_to_paragraph: "The cited messages do not talk about this paragraph. Cite the message that shows it is wrong, or leave the paragraph.",
+  source_unrelated_to_paragraph: "The cited messages do not talk about this paragraph. Cite the NEW message whose text states the new fact (an assistant message is fine for knowledge), or leave the paragraph.",
   single_paragraph_only: "Send one paragraph without blank lines.",
   text_has_heading: "Send the statement only, without a heading line.",
   duplicate_of_existing_preference: "User/preferences.md already says this. Use replace_fact on that paragraph, or skip it.",
@@ -123,12 +123,13 @@ function readFactAction(state: RunState, a: Record<string, any>): ActionOutcome 
   let next: number | undefined;
   for (const paragraph of paragraphs.filter((p) => p.ordinal >= from)) {
     const whole = paragraph.text.length <= PARAGRAPH_VIEW_CHARS;
-    const body = paragraph.heading ? `${paragraph.text} (heading, not editable)` : whole ? paragraph.text : `${paragraph.text.slice(0, PARAGRAPH_VIEW_CHARS)}… (too long to edit)`;
+    const sourceLine = /^\[source:[^\]]*\]$/.test(paragraph.text);
+    const body = paragraph.heading ? `${paragraph.text} (heading, not editable)` : sourceLine ? `${paragraph.text} (source line of the paragraphs below, not editable)` : whole ? paragraph.text : `${paragraph.text.slice(0, PARAGRAPH_VIEW_CHARS)}… (too long to edit)`;
     const line = `[${paragraph.ordinal}] ${body}`;
     if (size + line.length > OBSERVATION_CHARS) { next = paragraph.ordinal; break; }
     size += line.length + 1;
     lines.push(line);
-    if (whole && !paragraph.heading) shown.set(paragraph.ordinal, paragraph.text);
+    if (whole && !paragraph.heading && !sourceLine) shown.set(paragraph.ordinal, paragraph.text);
   }
   if (next !== undefined) lines.push(`… more paragraphs: call read_fact with "from": ${next}`);
   // Reading from the top replaces the old numbers of that file, so a number never points at text from another version.

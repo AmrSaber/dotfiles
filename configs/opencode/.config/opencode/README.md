@@ -36,11 +36,17 @@ agent-memory stores every user and assistant message in one SQLite database and 
 | `plugins/agent-memory/events.ts` | Resubscribing turn-end event stream shared by capture and recall. |
 | `plugins/agent-memory/backfill.ts` | Import from the OpenCode database and from the MemPalace Chroma database. |
 | `plugins/agent-memory/facts.ts` | Facts directory, front-matter parse, heading chunking, the in-memory chunk cache and `searchFacts`. |
-| `plugins/agent-memory/facts-write.ts` | The one validated, atomic, locked and logged write path for facts. |
+| `plugins/agent-memory/facts-write.ts` | The one validated, atomic, locked and logged write path for facts: `writeFact` and paragraph-level `editParagraph`. |
 | `plugins/agent-memory/facts-rules.ts` | `FACTS_RULES`, `agentInstructions()` and `renderCatalogue()`. |
-| `plugins/agent-memory/distill.ts` | The distiller: per-session flock loop, chunking, Haiku call, fact validation and writing, atomic commit, queue and event wiring. |
-| `plugins/agent-memory/distill-prompt.ts` | The distiller prompt (SOP plus `FACTS_RULES`). |
-| `plugins/agent-memory/distill-state.ts` | Watermark and retry state, backoff, pending-session query, `distill_log` (in `ops.db`), status lines, one-time warning. |
+| `plugins/agent-memory/distill.ts` | Per-session flock loop, chunking, one agent run per chunk, atomic commit of the episodes and the watermark. |
+| `plugins/agent-memory/distill-agent.ts` | The agent loop: prompt per step, reply parsing, limits, timeouts, trace, `finish`. |
+| `plugins/agent-memory/distill-actions.ts` | The actions: reads, `write_fact`, `replace_fact`, `remove_fact`, read-first bookkeeping. |
+| `plugins/agent-memory/distill-validate.ts` | Source and content rules for every fact change. |
+| `plugins/agent-memory/distill-triggers.ts` | Plugin wiring: turn and idle debounce, 60 s sweep, queue, retry timers. |
+| `plugins/agent-memory/distill-command.ts` | `/memory distill`. |
+| `plugins/agent-memory/distill-prompt.ts` | The distiller prompt (SOP, action protocol, `FACTS_RULES`). |
+| `plugins/agent-memory/facts-paragraphs.ts` | Split a fact file into numbered paragraphs. |
+| `plugins/agent-memory/distill-state.ts` | Watermark and retry state, backoff, pending and due-session queries, `distill_log` (in `ops.db`), status lines, one-time warning. |
 | `plugins/agent-memory/episodes.ts` | Insert, search and list episodes. |
 | `plugins/agent-memory/lock.ts` | Non-blocking and timeout `flock` helpers. |
 | `plugins/agent-memory/cli.ts` | Command-line access to all of the above. |
@@ -59,26 +65,31 @@ Facts are Markdown files and are searched directly, with no database index. Each
 
 ### Distiller
 
-After a turn ends (`session.execution.succeeded`), and for any backlog at plugin start, the distiller reads the session's messages after its watermark and asks the fast model for episodes and facts.
+The distiller keeps episodes and facts true. It is a small agent loop, not an OpenCode session, so nothing it does is captured or recalled and it cannot recurse. A plain TypeScript loop calls the fast model with a JSON action protocol and runs the actions itself.
 
-- **Input.** Messages after `distill_state.last_seq`, read from the database. Capture is asynchronous (spool plus a detached worker), so the distiller first calls `captureNow(sessionID)`, which spools and drains in-process, so the newest turn is in the database before it reads. Chunks hold at most about 12,000 characters, split on message boundaries. Tool calls show names only, never outputs. One model call per chunk, 60 s timeout.
-- **Context.** Each chunk's prompt also shows the messages right before it (the last 3, each clipped to 1,200 characters, 3,000 in total, newest kept; tool names only) under `# Earlier messages (CONTEXT ONLY)`. They let the model read a short "agreed" or "do that" against the proposal it answers. They never move the watermark, the chunking or the episode ranges. Code drops context IDs from episodes and rejects facts that cite them (`source_in_context_only`); a decision or preference must cite a message of the new chunk (`source_outside_new_messages`). `AGENT_MEMORY_DISTILL_CONTEXT=0` turns the section off.
-- **Prompt.** The SOP, `FACTS_RULES` verbatim, the facts catalogue, the top 5 existing fact snippets that match the chunk, and the current `User/preferences.md` (6,000 characters at most).
-- **Episodes** (at most 4 per run): title, 2 to 6 sentence summary, also-known-as keywords, source message IDs. They are indexed in `episodes_fts`. Recall rescales their bm25 scores so the best episode ties with the best message (a small index scores weakly in absolute terms), then ranks them above facts and messages in recall and in `memory_search` (`kind: "all"` lists episodes first).
-- **Facts** (at most 2 per run; most excerpts produce none). The prompt gives one five-question gate and good and bad examples. Code enforces: valid kind, a concrete source (URL, repository path, ticket or `msg_…` ID), a `[source: …, today]` block in the content, existing message IDs that belong to the distilled session, for decisions and preferences a cited user-role message, a dated source block in every new paragraph (and the block must cite the `source` message), no email or phone number, and a preference that restates (word overlap of 0.6 or more) any line of `User/preferences.md` is dropped. A `replace` is allowed only for a file shown in full to the model and must keep most of its lines. Rejections go to `distill_log.rejections_json`. Writes go through `writeFact` with actor `distiller`, so they land in `facts-writes.log`. A stale base triggers one re-merge, then a drop.
-- **Skips.** Opted-out sessions (children inherit), sessions whose first message starts with "You are a subagent", fewer than 2 new messages, and `AGENT_MEMORY_DISTILL=false`. Skipped sessions move the watermark, so turning memory on later does not distill what was said while it was off. The startup sweep ignores sessions older than 30 days.
+- **When it runs.** Per session, at the earlier of 5 agent turns (`session.execution.succeeded`) and 30 minutes without a turn end. `AGENT_MEMORY_DISTILL_TURNS` and `AGENT_MEMORY_DISTILL_IDLE_MIN` set the limits; the idle timers do not keep the process alive. The turn count is the larger of the in-memory count and the user messages after the watermark, so a restart loses nothing. A 60 s sweep applies the same rule to the stored messages (5 user messages after the watermark, or 2 or more undistilled messages and no message for 30 minutes), so it also catches up after restarts and retries sessions in backoff. `/memory distill` starts a run at once (see below).
+- **Input.** Messages after `distill_state.last_seq`, read from the database. Capture is asynchronous (spool plus a detached worker), so the distiller first calls `captureNow(sessionID)`, which spools and drains in-process, so the newest turn is in the database before it reads. Chunks hold at most about 12,000 characters, split on message boundaries, and each chunk gets its own run. Tool calls show names only, never outputs. The prompt also shows the catalogue of fact files, the top 5 existing fact snippets that match the chunk, and the messages right before the chunk (the last 3, each clipped to 1,200 characters, 3,000 in total) under `# Earlier messages (CONTEXT ONLY)`. `AGENT_MEMORY_DISTILL_CONTEXT=0` turns the context section off.
+- **The loop.** Each reply is one JSON object `{"actions":[...]}` (at most 6 actions; fences and prose around it are tolerated, one repair retry shows the parse error, a second failure aborts the run). The plugin runs the actions and adds the results to the next prompt. Limits: 8 steps, 4 fact changes, 2 removals, results clipped to 6,000 characters, prompt budget about 60,000 characters (oldest results are trimmed first), 60 s per model call, 3 minutes per run.
+- **Actions.** `search_facts`, `read_fact` (numbered paragraphs), `search_memory` (other sessions, read-only), `read_session` (more messages of this session, clipped, tool names only), `write_fact` (`append` or `create`), `replace_fact` and `remove_fact` (one paragraph), and `finish` (the episodes). Paths stay inside the facts directory.
+- **Paragraphs.** A paragraph is a block between blank lines. A heading is its own paragraph and cannot be edited. Each top-level list item is its own paragraph. Replace and remove accept only a paragraph that `read_fact` showed in full during this run (`not_read_in_this_run` otherwise). Under the facts-write lock the paragraph text must still match what was read (`stale_paragraph`), a heading is never touched, a file never loses its last paragraph (`would_empty_file`), and the front matter and every other byte stay as they were. Removals need a reason and the cited messages must share words with the paragraph (`source_unrelated_to_paragraph`).
+- **Change rules.** Code enforces them, the prompt only asks. Every change cites 1 to 4 message IDs that exist, belong to this session and are in the new range of the chunk (`source_outside_new_messages`, `source_in_context_only`). A decision or preference must cite user messages. The plugin adds the dated `[source: <ids> in <session>, <today>]` block to every paragraph that lacks one. Also enforced: no email or phone number, no front matter or headings inside replacements, at most 3,000 characters, a preference that restates (word overlap of 0.6 or more) any line of `User/preferences.md` is dropped, and a near-duplicate append is rejected. Rejections come back to the model as results, so it can fix them; a reply that holds `finish` and a rejected change defers the `finish`. Writes go through `writeFact` and `editParagraph` with actor `distiller`, so every append, replace (mode `replace`, with the old paragraph as `before`) and removal (mode `remove`, with the `reason`) lands in `facts-writes.log`.
+- **Episodes** (at most 4 per run): title, 2 to 6 sentence summary, also-known-as keywords, source message IDs. They come from `finish`, are indexed in `episodes_fts`, and rank above facts and messages in recall and in `memory_search`. A run that ends without `finish` (step cap, timeout, parse failure) writes no episode and does not move the watermark. It retries with the backoff below; facts it already wrote stay and show up as `already_recorded` on the retry.
+- **Skips.** Opted-out sessions (children inherit), sessions whose first message starts with "You are a subagent", fewer than 2 new messages, `AGENT_MEMORY_DISTILL=false`, and sessions older than 30 days. Skipped sessions move the watermark, so turning memory on later does not distill what was said while it was off.
 - **Failures.** Retries after 30 s, 2 min, 10 min, 1 h and 6 h. The next failure parks the session as `failed`. `memory_status` and `doctor` list failed sessions, and the next model call gets one `<memory-warning>` naming `agent-memory.log` and `cli.ts doctor`. `cli.ts distill --session ID --force` retries.
+- **Logging.** One `distill_log` row per chunk: timings, steps, model calls, action counts, episodes, facts written, replaced, removed and rejected (with reasons), and a trace of every step with the outcome of each action (at most 20 KB). `cli.ts distill-trace --session ID` prints the last run.
+
+**`/memory distill`.** Starts the loop for the current session now. It ignores the 5-turn and 30-minute rule but not the per-session lock, retries a session that is in backoff, and replies with a short synthetic message "Distilling...". When the run ends, a second message lists the episodes written and the files appended to, replaced in or removed from, or says "Nothing to record". After `/memory off` the command answers "Distillation is off for this session" and does not run. `cli.ts distill --session ID [--dry-run] [--from-seq N] [--to-seq N]` runs the same code (a dry run reads for real and only reports its changes).
 
 **Concurrency model.**
 
 1. Every turn-end event reaches every plugin instance, and the CLI can run too. A per-session non-blocking `flock` (`locks/distill-<session>.lock`) lets one run at a time.
-2. A caller first sets `distill_state.dirty=1`, then tries the lock. The loser returns. The holder clears the flag before each pass and loops again when the flag is set or new messages arrived. A burst of N events gives one run, plus at most one follow-up.
+2. A caller first sets `distill_state.dirty=1`, then tries the lock. The loser returns. The holder clears the flag before each pass and loops again only when the flag is set, so a `/memory distill` during a run gets one follow-up and an ordinary trigger during a run is counted toward the next debounce.
 3. After releasing the lock, the holder checks the flag once more, so a flag set during release is not lost.
-4. In one process a bounded queue (session IDs only, deduplicated, oldest first) feeds at most `AGENT_MEMORY_DISTILL_CONCURRENCY` model calls. Across processes the per-session lock covers it.
+4. In one process a bounded queue (session IDs only, deduplicated, oldest first) feeds at most `AGENT_MEMORY_DISTILL_CONCURRENCY` runs. Across processes the per-session lock covers it.
 5. Episodes and the watermark commit in one transaction with `UPDATE … WHERE last_seq = ?`. A stale writer changes no row and rolls back.
-6. Facts are written before the commit, under the facts-write lock from step 1 (two sessions can write one file). A fact whose source block is already in the file is a no-op, so a crash before the commit duplicates nothing on retry. The kernel drops the flock of a dead process.
+6. Facts are written before the commit, under the facts-write lock (two sessions can write one file). A fact whose source block is already in the file is a no-op, so a crash before the commit duplicates nothing on retry. The kernel drops the flock of a dead process.
 
-Tables: `distill_state` (watermark, dirty flag, status, attempts, next try), `episodes` (+ `episodes_fts`), `distill_log` in `ops.db` (one row per chunk: timings, episode and fact counts by kind, rejections, error).
+Tables: `distill_state` (watermark, dirty flag, status, attempts, next try), `episodes` (+ `episodes_fts`), `distill_log` in `ops.db` (one row per chunk).
 
 ### Data locations
 
@@ -101,9 +112,11 @@ Tables: `distill_state` (watermark, dirty flag, status, attempts, next try), `ep
 | `AGENT_MEMORY_OPS_RETENTION_DAYS` | Delete `ops.db` run-log rows older than this many days, at plugin start and then daily. Default 90; `0` keeps everything. |
 | `AGENT_MEMORY_DISTILL` | `false`, `0`, or `no` turns the distiller off. |
 | `AGENT_MEMORY_DISTILL_CONTEXT` | `false`, `0`, or `no` removes the earlier-messages context from the distiller prompt. |
-| `AGENT_MEMORY_DISTILL_CONCURRENCY` | Model calls in flight per plugin instance. Default 2, at most 8. |
-| `AGENT_MEMORY_DISTILL_MAX_AGE_DAYS` | The startup sweep skips sessions whose last message is older. Default 30. |
-| `OC_FAST_MODEL` | Model for the recall worker, as `providerID/modelID` or a bare model ID (provider `amazon-bedrock`). Default `amazon-bedrock/global.anthropic.claude-haiku-5-5`. |
+| `AGENT_MEMORY_DISTILL_CONCURRENCY` | Distiller runs in flight per plugin instance. Default 2, at most 8. |
+| `AGENT_MEMORY_DISTILL_MAX_AGE_DAYS` | The sweep skips sessions whose last message is older. Default 30. |
+| `AGENT_MEMORY_DISTILL_TURNS` | Agent turns that start a distiller run. Default 5. |
+| `AGENT_MEMORY_DISTILL_IDLE_MIN` | Minutes without a turn end that start a distiller run. Default 30. |
+| `OC_FAST_MODEL` | Model for the recall worker and the distiller, as `providerID/modelID` or a bare model ID (provider `amazon-bedrock`). Default `amazon-bedrock/global.anthropic.claude-haiku-5-5`. |
 
 ### How capture works
 
@@ -183,6 +196,7 @@ bun plugins/agent-memory/cli.ts ops status
 bun plugins/agent-memory/cli.ts ops prune --days 30
 bun plugins/agent-memory/cli.ts distill --session <id> [--dry-run [--from-seq N] [--to-seq N]] [--force]
 bun plugins/agent-memory/cli.ts distill --all-pending
+bun plugins/agent-memory/cli.ts distill-trace --session <id>
 bun plugins/agent-memory/cli.ts episodes --session <id>
 bun plugins/agent-memory/cli.ts facts-log --limit 20
 bun plugins/agent-memory/cli.ts reindex

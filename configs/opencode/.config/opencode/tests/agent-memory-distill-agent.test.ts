@@ -226,6 +226,17 @@ test("at most 2 removals per run, headings and the last paragraph of a file stay
   expect(readFileSync(join(root(), "Tools/one.md"), "utf8")).toContain("only servers list");
 });
 
+test("a source-only line stays: it is shown but cannot be replaced or removed", async () => {
+  putFact("Tools/src.md", "# Notes\n\n[source: a/b.md, 2026-12-10]\n\nThe servers list is stable. [source: a/b.md, 2026-12-10]\n\nThe servers list is sorted. [source: a/b.md, 2026-12-10]\n");
+  seedFix();
+  const rm = (n: number) => ({ type: "remove_fact", path: "Tools/src.md", paragraph: n, reason: "the servers list is stable now", sources: ["msg_sa1"] });
+  const deps = fakeDeps([actions(read("Tools/src.md")), actions(rm(2), rm(4)), actions(finish())]);
+  const result = await distillSession(deps, "sa");
+  expect(deps.calls[1]).toContain("[2] [source: a/b.md, 2026-12-10] (source line");
+  expect(result.chunks[0].facts.map((f) => f.reason ?? f.verdict)).toEqual(["not_read_in_this_run", "remove"]);
+  expect(readFileSync(join(root(), "Tools/src.md"), "utf8")).toContain("# Notes\n\n[source: a/b.md, 2026-12-10]\n\nThe servers list is stable.");
+});
+
 // ---- guards of writes ---------------------------------------------------------------------------------
 
 test("a write fixes its own rejection from the observation, and finish waits while a change of the same reply was rejected", async () => {
