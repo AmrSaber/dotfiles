@@ -31,7 +31,7 @@ const HELP = `agent-memory CLI
   injections [--limit N] [--json]   recent recall runs and latency stats
   ops status [--json]   row counts, oldest and newest row and file size of ops.db (the run logs)
   ops prune [--days N]   delete run-log rows older than N days (default: AGENT_MEMORY_OPS_RETENTION_DAYS or 90; 0 keeps all)
-  distill [--session ID] [--all-pending] [--dry-run] [--force]   run the distiller (dry-run shows proposals and verdicts, writes nothing)
+  distill [--session ID] [--all-pending] [--dry-run [--from-seq N] [--to-seq N]] [--force]   run the distiller (dry-run shows proposals and verdicts, writes nothing; the seq range picks the messages)
   episodes [--session ID] [--limit N] [--json]
   facts-log [--limit N] [--json]   recent automatic and manual fact writes
   reindex
@@ -45,7 +45,7 @@ const options = {
   since: { type: "string" }, before: { type: "string" }, directory: { type: "string" }, title: { type: "string" },
   limit: { type: "string" }, days: { type: "string" }, offset: { type: "string" }, cap: { type: "string" }, length: { type: "string" },
   direction: { type: "string" }, count: { type: "string" },
-  "dry-run": { type: "boolean" }, "all-pending": { type: "boolean" }, force: { type: "boolean" },
+  "dry-run": { type: "boolean" }, "from-seq": { type: "string" }, "to-seq": { type: "string" }, "all-pending": { type: "boolean" }, force: { type: "boolean" },
   "from-opencode": { type: "boolean" }, "from-palace": { type: "boolean" }, source: { type: "string" },
 } as const;
 
@@ -175,7 +175,7 @@ function runOps(path: string, action: string | undefined, days: number | undefin
   fail("usage: ops status | ops prune [--days N]");
 }
 
-async function runDistill(path: string, values: { session?: string[]; "all-pending"?: boolean; "dry-run"?: boolean; force?: boolean; json?: boolean }) {
+async function runDistill(path: string, values: { session?: string[]; "all-pending"?: boolean; "dry-run"?: boolean; "from-seq"?: string; "to-seq"?: string; force?: boolean; json?: boolean }) {
   // The distiller opens the default database, so point it at the one the CLI was given.
   process.env.AGENT_MEMORY_DIR = dirname(path);
   const db = readDb(path);
@@ -185,7 +185,10 @@ async function runDistill(path: string, values: { session?: string[]; "all-pendi
   const results: Record<string, SessionResult> = {};
   for (const id of ids) {
     const started = performance.now();
-    const result = await distillSession({ generate: generateViaCli }, id, { dryRun: values["dry-run"], force: values.force });
+    const result = await distillSession({ generate: generateViaCli }, id, {
+      dryRun: values["dry-run"], force: values.force,
+      fromSeq: values["from-seq"] === undefined ? undefined : Number(values["from-seq"]), toSeq: values["to-seq"] === undefined ? undefined : Number(values["to-seq"]),
+    });
     results[id] = result;
     if (values.json) continue;
     console.log(`${id}: ${result.status}${result.reason ? ` (${result.reason})` : ""} chunks=${result.chunks.length} episodes=${result.episodes} ` +

@@ -62,6 +62,7 @@ Facts are Markdown files and are searched directly, with no database index. Each
 After a turn ends (`session.execution.succeeded`), and for any backlog at plugin start, the distiller reads the session's messages after its watermark and asks the fast model for episodes and facts.
 
 - **Input.** Messages after `distill_state.last_seq`, read from the database. Capture is asynchronous (spool plus a detached worker), so the distiller first calls `captureNow(sessionID)`, which spools and drains in-process, so the newest turn is in the database before it reads. Chunks hold at most about 12,000 characters, split on message boundaries. Tool calls show names only, never outputs. One model call per chunk, 60 s timeout.
+- **Context.** Each chunk's prompt also shows the messages right before it (the last 3, each clipped to 1,200 characters, 3,000 in total, newest kept; tool names only) under `# Earlier messages (CONTEXT ONLY)`. They let the model read a short "agreed" or "do that" against the proposal it answers. They never move the watermark, the chunking or the episode ranges. Code drops context IDs from episodes and rejects facts that cite them (`source_in_context_only`); a decision or preference must cite a message of the new chunk (`source_outside_new_messages`). `AGENT_MEMORY_DISTILL_CONTEXT=0` turns the section off.
 - **Prompt.** The SOP, `FACTS_RULES` verbatim, the facts catalogue, the top 5 existing fact snippets that match the chunk, and the current `User/preferences.md` (6,000 characters at most).
 - **Episodes** (at most 4 per run): title, 2 to 6 sentence summary, also-known-as keywords, source message IDs. They are indexed in `episodes_fts`. Recall rescales their bm25 scores so the best episode ties with the best message (a small index scores weakly in absolute terms), then ranks them above facts and messages in recall and in `memory_search` (`kind: "all"` lists episodes first).
 - **Facts** (at most 2 per run; most excerpts produce none). The prompt gives one five-question gate and good and bad examples. Code enforces: valid kind, a concrete source (URL, repository path, ticket or `msg_…` ID), a `[source: …, today]` block in the content, existing message IDs that belong to the distilled session, for decisions and preferences a cited user-role message, a dated source block in every new paragraph (and the block must cite the `source` message), no email or phone number, and a preference that restates (word overlap of 0.6 or more) any line of `User/preferences.md` is dropped. A `replace` is allowed only for a file shown in full to the model and must keep most of its lines. Rejections go to `distill_log.rejections_json`. Writes go through `writeFact` with actor `distiller`, so they land in `facts-writes.log`. A stale base triggers one re-merge, then a drop.
@@ -99,6 +100,7 @@ Tables: `distill_state` (watermark, dirty flag, status, attempts, next try), `ep
 | `AGENT_MEMORY_RECALL` | `false`, `0`, or `no` turns automatic recall off for every session. Capture and tools stay on. |
 | `AGENT_MEMORY_OPS_RETENTION_DAYS` | Delete `ops.db` run-log rows older than this many days, at plugin start and then daily. Default 90; `0` keeps everything. |
 | `AGENT_MEMORY_DISTILL` | `false`, `0`, or `no` turns the distiller off. |
+| `AGENT_MEMORY_DISTILL_CONTEXT` | `false`, `0`, or `no` removes the earlier-messages context from the distiller prompt. |
 | `AGENT_MEMORY_DISTILL_CONCURRENCY` | Model calls in flight per plugin instance. Default 2, at most 8. |
 | `AGENT_MEMORY_DISTILL_MAX_AGE_DAYS` | The startup sweep skips sessions whose last message is older. Default 30. |
 | `OC_FAST_MODEL` | Model for the recall worker, as `providerID/modelID` or a bare model ID (provider `amazon-bedrock`). Default `amazon-bedrock/global.anthropic.claude-haiku-5-5`. |
@@ -179,7 +181,7 @@ bun plugins/agent-memory/cli.ts backup ~/backups/memory.db
 bun plugins/agent-memory/cli.ts injections --limit 20
 bun plugins/agent-memory/cli.ts ops status
 bun plugins/agent-memory/cli.ts ops prune --days 30
-bun plugins/agent-memory/cli.ts distill --session <id> [--dry-run] [--force]
+bun plugins/agent-memory/cli.ts distill --session <id> [--dry-run [--from-seq N] [--to-seq N]] [--force]
 bun plugins/agent-memory/cli.ts distill --all-pending
 bun plugins/agent-memory/cli.ts episodes --session <id>
 bun plugins/agent-memory/cli.ts facts-log --limit 20

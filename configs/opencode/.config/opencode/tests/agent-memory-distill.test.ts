@@ -3,7 +3,7 @@ import { copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from
 import { dirname, join } from "node:path";
 import { openOpsDb } from "../plugins/agent-memory/ops-db";
 import { openDb, schemaVersion, SCHEMA_VERSION, upsertMessages } from "../plugins/agent-memory/db";
-import { chunkMessages, distillSession, parseDistillJson, registerDistill, type DistillDeps, type StoredRow } from "../plugins/agent-memory/distill";
+import { chunkMessages, distillSession, loadContext, parseDistillJson, registerDistill, type DistillDeps, type StoredRow } from "../plugins/agent-memory/distill";
 import {
   BACKOFF_MS, distillStatusLines, distillSummary, getState, pendingSessions, resetDistillWarning, takeDistillWarning,
 } from "../plugins/agent-memory/distill-state";
@@ -438,6 +438,148 @@ test("dry run reports verdicts and the raw reply and writes nothing", async () =
   expect(logRows()).toEqual([]);
 });
 
+// ---- context from before the chunk ---------------------------------------------------------------
+
+// Messages ids msg_<sid><n>, roles alternate starting with `user`.
+function seedTexts(sid: string, texts: string[], tools: Record<number, string[]> = {}) {
+  const db = openDb();
+  upsertMessages(db, { id: sid, title: `Chat ${sid}`, directory: "/w" }, texts.map((text, i) => ({
+    id: mid(sid, i + 1), role: i % 2 === 0 ? "user" as const : "assistant" as const, ts: Date.now() - 1000 * (texts.length - i), text,
+    tools: (tools[i + 1] ?? []).map((name) => ({ name, summary: "SECRET-TOOL-SUMMARY" })),
+  })));
+  db.close();
+}
+
+const setWatermark = (sid: string, seq: number) => { const db = openDb(); db.run("INSERT OR REPLACE INTO distill_state(session_id, last_seq, status, attempts, dirty, updated_at) VALUES (?, ?, 'ok', 0, 0, 0)", [sid, seq]); db.close(); };
+
+test("context is the last 3 messages before the chunk, tools by name only, and empty at the start of a session", () => {
+  seedTexts("sa", ["one", "two", "three", "four", "five"], { 2: ["bash"] });
+  const db = openDb();
+  const context = loadContext(db, "sa", 5);
+  expect(context.rows.map((row) => row.id)).toEqual([mid("sa", 2), mid("sa", 3), mid("sa", 4)]);
+  expect(context.text.indexOf("two")).toBeLessThan(context.text.indexOf("four"));
+  expect(context.text).toContain("tools called: bash");
+  expect(context.text).not.toContain("SECRET-TOOL-SUMMARY");
+  expect(loadContext(db, "sa", 1)).toEqual({ rows: [], text: "" });
+  expect(loadContext(db, "sa", 3).rows).toHaveLength(2);
+  db.close();
+});
+
+test("context clips each message to 1200 characters and drops the oldest messages that do not fit in 3000", () => {
+  seedTexts("sa", ["a".repeat(2000), "b".repeat(2000), "c".repeat(2000), "d".repeat(2000), "e"]);
+  const db = openDb();
+  const context = loadContext(db, "sa", 5);
+  expect(context.text.length).toBeLessThanOrEqual(3000);
+  expect(context.rows.map((row) => row.id)).toEqual([mid("sa", 3), mid("sa", 4)]);
+  expect(context.text).toContain("… [clipped]");
+  expect(context.text).not.toContain("b".repeat(10));
+  expect(context.text).not.toContain("c".repeat(1300));
+  db.close();
+});
+
+test("the prompt shows the earlier messages as CONTEXT ONLY before the NEW excerpt, and omits the section at the start of a session", async () => {
+  seedTexts("sa", ["propose: use the HTTP remote for Gerrit?", "I suggest HTTP because port 29418 is blocked", "agreed", "noted, will do"]);
+  setWatermark("sa", 2);
+  const deps = fakeDeps([reply({})]);
+  await distillSession(deps, "sa");
+  const prompt = deps.calls[0];
+  expect(prompt).toContain("# Earlier messages (CONTEXT ONLY)");
+  expect(prompt).toContain("Do NOT write episodes or facts from them, do NOT cite their ids as sources");
+  expect(prompt.indexOf("CONTEXT ONLY")).toBeLessThan(prompt.indexOf("# NEW conversation excerpt"));
+  const [before, after] = prompt.split("# NEW conversation excerpt");
+  expect(before).toContain("I suggest HTTP because port 29418 is blocked");
+  expect(before).toContain(`[${mid("sa", 2)}]`);
+  expect(after).not.toContain(`[${mid("sa", 2)}]`);
+  expect(after).toContain(`[${mid("sa", 3)}] user`);
+  expect(state("sa")).toMatchObject({ lastSeq: 4 });
+
+  seed("sb", 4);
+  const first = fakeDeps([reply({})]);
+  await distillSession(first, "sb");
+  expect(first.calls[0]).not.toContain("CONTEXT ONLY");
+  expect(first.calls[0]).toContain("# NEW conversation excerpt");
+});
+
+test("AGENT_MEMORY_DISTILL_CONTEXT=0 removes the context section", async () => {
+  seedTexts("sa", ["propose X", "I suggest X", "agreed", "noted"]);
+  setWatermark("sa", 2);
+  process.env.AGENT_MEMORY_DISTILL_CONTEXT = "0";
+  const deps = fakeDeps([reply({})]);
+  await distillSession(deps, "sa");
+  expect(deps.calls[0]).not.toContain("CONTEXT ONLY");
+  expect(deps.calls[0]).not.toContain("I suggest X");
+});
+
+test("later chunks of one run get the previous chunk's tail as context, and the ranges and watermark stay the same", async () => {
+  seed("sa", 8);
+  const deps = fakeDeps([reply({ episodes: [episode("Part")] })], { chunkChars: 150 });
+  const result = await distillSession(deps, "sa");
+  expect(deps.calls[0]).not.toContain("CONTEXT ONLY");
+  for (const [i, chunk] of result.chunks.slice(1).entries()) {
+    const call = deps.calls[i + 1];
+    expect(call).toContain("CONTEXT ONLY");
+    expect(call.split("# NEW conversation excerpt")[0]).toContain(`[${mid("sa", chunk.fromSeq - 1)}]`);
+  }
+  expect(query("SELECT from_seq, to_seq FROM episodes ORDER BY from_seq").map((e) => [e.from_seq, e.to_seq]))
+    .toEqual(result.chunks.map((c) => [c.fromSeq, c.toSeq]));
+  expect(state("sa")!.lastSeq).toBe(8);
+});
+
+test("a confirmation after the watermark carries the proposal into the prompt", async () => {
+  seedTexts("sa", ["how do we clone?", "Proposal: switch every clone to the HTTP remote, because SSH port 29418 is blocked on the VPN.", "agreed", "Done."]);
+  setWatermark("sa", 2);
+  const deps = fakeDeps([reply({})]);
+  await distillSession(deps, "sa");
+  expect(deps.calls[0].split("# NEW conversation excerpt")[0]).toContain("switch every clone to the HTTP remote");
+  expect(deps.calls[0].split("# NEW conversation excerpt")[1]).not.toContain("switch every clone");
+});
+
+test("an episode that cites only context ids loses them and points at its own messages", async () => {
+  seedTexts("sa", ["propose X", "I suggest X", "agreed", "noted"]);
+  setWatermark("sa", 2);
+  await distillSession(fakeDeps([reply({ episodes: [episode("Only context", [mid("sa", 2)]), episode("Mixed", [mid("sa", 2), mid("sa", 3)])] })]), "sa");
+  const rows = query("SELECT title, message_ids_json, from_seq, to_seq FROM episodes ORDER BY id");
+  expect(JSON.parse(rows[0].message_ids_json)).toEqual([mid("sa", 3), mid("sa", 4)]);
+  expect(JSON.parse(rows[1].message_ids_json)).toEqual([mid("sa", 3)]);
+  expect(rows.map((r) => [r.from_seq, r.to_seq])).toEqual([[3, 4], [3, 4]]);
+});
+
+test("a decision citing the new user confirmation is accepted, one citing only a context message is rejected", async () => {
+  seedTexts("sa", ["how do we clone?", "Proposal: use the HTTP remote because SSH is blocked.", "agreed", "Done."]);
+  setWatermark("sa", 2);
+  const decision = (id: string) => fact("sa", {
+    kind: "decision", path: "Tools/gerrit.md", heading: "Decisions", source: id,
+    content: `- ${today()}: Use the HTTP remote because SSH is blocked. [source: ${id} in sa, ${today()}]`,
+  });
+  const accepted = await distillSession(fakeDeps([reply({ facts: [decision(mid("sa", 3))] })]), "sa", { dryRun: true });
+  expect(accepted.chunks[0].facts[0]).toMatchObject({ verdict: "write" });
+
+  const rejected = await distillSession(fakeDeps([reply({ facts: [decision(mid("sa", 1))] })]), "sa", { dryRun: true });
+  expect(rejected.chunks[0].facts[0]).toMatchObject({ verdict: "reject", reason: "source_in_context_only" });
+});
+
+test("a decision citing an old message outside the new chunk is rejected, a knowledge fact citing a context message too", async () => {
+  seedTexts("sa", ["one", "two", "three", "four", "five", "six", "seven"]);
+  setWatermark("sa", 5);
+  const decision = fact("sa", { kind: "decision", source: mid("sa", 1), content: `- Something. [source: ${mid("sa", 1)} in sa, ${today()}]` });
+  const old = await distillSession(fakeDeps([reply({ facts: [decision] })]), "sa", { dryRun: true });
+  expect(old.chunks[0].facts[0]).toMatchObject({ verdict: "reject", reason: "source_outside_new_messages" });
+  const knowledge = fact("sa", { source: mid("sa", 5), content: `The Gerrit SSH port is 29418. [source: ${mid("sa", 5)} in sa, ${today()}]` });
+  const ctx = await distillSession(fakeDeps([reply({ facts: [knowledge] })]), "sa", { dryRun: true });
+  expect(ctx.chunks[0].facts[0]).toMatchObject({ verdict: "reject", reason: "source_in_context_only" });
+  const fine = await distillSession(fakeDeps([reply({ facts: [fact("sa", { source: mid("sa", 6), content: `The Gerrit SSH port is 29418. [source: ${mid("sa", 6)} in sa, ${today()}]` })] })]), "sa", { dryRun: true });
+  expect(fine.chunks[0].facts[0]).toMatchObject({ verdict: "write" });
+});
+
+test("dry run can start mid-session with fromSeq and stop at toSeq without touching the watermark", async () => {
+  seedTexts("sa", ["one", "two", "three", "four", "five", "six"]);
+  const deps = fakeDeps([reply({})]);
+  const result = await distillSession(deps, "sa", { dryRun: true, fromSeq: 3, toSeq: 4 });
+  expect(result.chunks.map((c) => [c.fromSeq, c.toSeq])).toEqual([[3, 4]]);
+  expect(deps.calls[0]).toContain("CONTEXT ONLY");
+  expect(state("sa")).toBeUndefined();
+});
+
 // ---- concurrency ---------------------------------------------------------------------------------
 
 type FakeEvents = { ctx: any; emit: (sessionID: string) => void };
@@ -562,7 +704,7 @@ test("the startup sweep distills backlog oldest first and skips sessions older t
   const events = eventsContext();
   const handle = await startDistill(events, {
     sweep: true, concurrency: 1,
-    generate: async (prompt: string) => { order.push(/session (\w+)/.exec(prompt.split("# Conversation excerpt")[1])![1]); return reply({}); },
+    generate: async (prompt: string) => { order.push(/session (\w+)/.exec(prompt.split("# NEW conversation excerpt")[1])![1]); return reply({}); },
   });
   await Bun.sleep(40);
   await handle.idle();

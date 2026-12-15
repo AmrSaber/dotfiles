@@ -24,6 +24,9 @@ import { dataDir } from "./paths";
 
 export const CHUNK_CHARS = 12_000;
 const MESSAGE_CHARS = 3000;
+const CONTEXT_MESSAGES = 3;
+const CONTEXT_MESSAGE_CHARS = 1200;
+const CONTEXT_CHARS = 3000;
 const MAX_FACTS = 2;
 const MAX_EPISODES = 4;
 const PREFERENCES = "User/preferences.md";
@@ -64,6 +67,9 @@ export interface RunOptions {
   dryRun?: boolean;
   // Retry a session that is `failed` or still in backoff.
   force?: boolean;
+  // Dry run only: start at this message seq instead of the watermark, and stop after `toSeq`.
+  fromSeq?: number;
+  toSeq?: number;
 }
 
 export interface FactVerdict {
@@ -146,6 +152,7 @@ async function runIteration(db: Database, deps: DistillDeps, sessionID: string, 
     logLine(gone ? "INFO" : "ERROR", `distill: capture of ${sessionID} failed: ${String(error)}`);
   }
   const state = options.dryRun ? (getState(db, sessionID) ?? { lastSeq: 0, status: null, nextTryAt: null }) : ensureState(db, sessionID);
+  if (options.dryRun && options.fromSeq !== undefined) state.lastSeq = options.fromSeq - 1;
   if (!options.force && !options.dryRun) {
     if (state.status === "failed") { total.status = "failed"; return false; }
     if (state.status === "retry" && (state.nextTryAt ?? 0) > now()) { total.status = "waiting"; return false; }
@@ -157,7 +164,7 @@ async function runIteration(db: Database, deps: DistillDeps, sessionID: string, 
   }
   if (options.force && !options.dryRun) resetState(db, sessionID);
 
-  const rows = readMessages(db, sessionID, state.lastSeq);
+  const rows = readMessages(db, sessionID, state.lastSeq).filter((row) => !options.dryRun || options.toSeq === undefined || row.seq <= options.toSeq);
   if (rows.length < 2) return false;
   let watermark = state.lastSeq;
   total.runs++;
@@ -245,10 +252,37 @@ export function chunkMessages(rows: StoredRow[], maxChars = CHUNK_CHARS): Chunk[
   return chunks;
 }
 
-function formatRow(row: StoredRow): string {
-  const text = row.text.length > MESSAGE_CHARS ? `${row.text.slice(0, MESSAGE_CHARS)}… [clipped]` : row.text;
+function formatRow(row: StoredRow, limit = MESSAGE_CHARS): string {
+  const text = row.text.length > limit ? `${row.text.slice(0, limit)}… [clipped]` : row.text;
   const tools = row.tools.length ? `\n  tools called: ${[...new Set(row.tools.map((tool) => tool.name))].join(", ")}` : "";
   return `[${row.id}] ${row.role} ${new Date(row.ts).toISOString().slice(0, 16).replace("T", " ")}:\n${text}${tools}`;
+}
+
+export interface ChunkContext {
+  rows: StoredRow[];
+  text: string;
+}
+
+export function contextEnabled(): boolean {
+  return !["false", "0", "no"].includes(process.env.AGENT_MEMORY_DISTILL_CONTEXT?.trim().toLowerCase() ?? "");
+}
+
+// The messages right before a chunk, so "agreed" or "do that" can be read against what was proposed.
+// Newest ones win: older messages that do not fit the size budget are dropped.
+export function loadContext(db: Database, sessionID: string, beforeSeq: number): ChunkContext {
+  const newestFirst = (db.query("SELECT id, seq, role, ts, text, tools FROM messages WHERE session_id = ? AND seq < ? ORDER BY seq DESC LIMIT ?")
+    .all(sessionID, beforeSeq, CONTEXT_MESSAGES) as any[]).map((row) => ({ ...row, tools: JSON.parse(row.tools || "[]") }) as StoredRow);
+  const rows: StoredRow[] = [];
+  const lines: string[] = [];
+  let size = 0;
+  for (const row of newestFirst) {
+    const line = formatRow(row, CONTEXT_MESSAGE_CHARS);
+    if (size + line.length > CONTEXT_CHARS) break;
+    rows.unshift(row);
+    lines.unshift(line);
+    size += line.length + 2;
+  }
+  return { rows, text: lines.join("\n\n") };
 }
 
 function logBase(sessionId: string, chunk: Chunk, startedAt: number, endedAt: number): DistillLogInput {
@@ -277,7 +311,8 @@ async function distillChunk(db: Database, deps: DistillDeps, sessionID: string, 
   const today = new Date(now()).toISOString().slice(0, 10);
   const context = factsContext(db, root, chunk.text);
   const title = (db.query("SELECT title FROM sessions WHERE id = ?").get(sessionID) as { title: string | null } | null)?.title ?? null;
-  const prompt = buildDistillPrompt({ sessionId: sessionID, sessionTitle: title, today, excerpt: chunk.text, ...context.prompt });
+  const earlier = contextEnabled() ? loadContext(db, sessionID, chunk.fromSeq) : { rows: [], text: "" };
+  const prompt = buildDistillPrompt({ sessionId: sessionID, sessionTitle: title, today, excerpt: chunk.text, context: earlier.text, ...context.prompt });
 
   const haikuStart = now();
   const raw = await ask(deps, prompt);
@@ -286,10 +321,17 @@ async function distillChunk(db: Database, deps: DistillDeps, sessionID: string, 
   if (!parsed) throw new Error(`unparseable distiller reply: ${raw.slice(0, 80)}`);
 
   const chunkIds = new Set(chunk.rows.map((row) => row.id));
-  const episodes = parsed.episodes.slice(0, MAX_EPISODES).map((episode) => ({ ...episode, messageIds: episode.messageIds.filter((id) => chunkIds.has(id)).slice(0, 6) }));
+  const contextIds = new Set(earlier.rows.map((row) => row.id));
+  const episodes = parsed.episodes.slice(0, MAX_EPISODES).map((episode) => {
+    const ids = episode.messageIds.filter((id) => chunkIds.has(id)).slice(0, 6);
+    // An episode that only cited context still needs a pointer into its own messages.
+    const fallback = !ids.length && episode.messageIds.some((id) => contextIds.has(id));
+    return { ...episode, messageIds: fallback ? [...new Set([chunk.rows[0].id, chunk.rows.at(-1)!.id])] : ids };
+  });
+  const scope = contextEnabled() ? { fromSeq: chunk.fromSeq, toSeq: chunk.toSeq, contextIds } : undefined;
   const facts: FactVerdict[] = parsed.facts.slice(MAX_FACTS).map((fact) => ({ kind: String(fact.kind), path: String(fact.path), verdict: "reject", reason: "over_cap" }));
   for (const proposed of parsed.facts.slice(0, MAX_FACTS)) {
-    facts.push(await handleFact(db, deps, sessionID, root, today, context.files, proposed, options.dryRun === true));
+    facts.push(await handleFact(db, deps, sessionID, root, today, context.files, proposed, options.dryRun === true, scope));
   }
 
   const result: ChunkResult = { fromSeq: chunk.fromSeq, toSeq: chunk.toSeq, haikuMs, episodes, facts, ...(options.dryRun ? { raw } : {}) };
@@ -368,14 +410,14 @@ function factsContext(db: Database, root: string, excerpt: string): FactsContext
 // ---- facts: validation and writing --------------------------------------------------------------
 
 async function handleFact(
-  db: Database, deps: DistillDeps, sessionID: string, root: string, today: string, full: Map<string, number>, proposed: ProposedFact, dryRun: boolean,
+  db: Database, deps: DistillDeps, sessionID: string, root: string, today: string, full: Map<string, number>, proposed: ProposedFact, dryRun: boolean, scope?: SourceScope,
 ): Promise<FactVerdict> {
   const label = { kind: String(proposed.kind), path: String(proposed.path) };
   const reject = (reason: string): FactVerdict => {
     logLine("INFO", `distill: dropped ${label.kind} fact ${label.path} of ${sessionID}: ${reason}`);
     return { ...label, verdict: "reject", reason };
   };
-  const checked = validateFact(db, sessionID, root, today, proposed);
+  const checked = validateFact(db, sessionID, root, today, proposed, scope);
   if (!checked.ok) return reject(checked.reason);
   const fact = checked.fact;
   const absolute = join(root, fact.path);
@@ -420,8 +462,15 @@ interface NormalizedFact {
   heading?: string;
 }
 
+// The new messages of the chunk, and the earlier ones shown only as context.
+interface SourceScope {
+  fromSeq: number;
+  toSeq: number;
+  contextIds: Set<string>;
+}
+
 // The prompt asks for these rules, but only this code enforces them.
-function validateFact(db: Database, sessionID: string, root: string, today: string, fact: ProposedFact): { ok: true; fact: NormalizedFact } | { ok: false; reason: string } {
+function validateFact(db: Database, sessionID: string, root: string, today: string, fact: ProposedFact, scope?: SourceScope): { ok: true; fact: NormalizedFact } | { ok: false; reason: string } {
   const no = (reason: string) => ({ ok: false as const, reason });
   if (!KINDS.includes(fact.kind as Kind)) return no("invalid_kind");
   if (typeof fact.path !== "string" || !fact.path) return no("missing_path");
@@ -440,10 +489,12 @@ function validateFact(db: Database, sessionID: string, root: string, today: stri
   // The `source` field and the dated block in the content must cite the same message, so the text is traceable.
   if (sourceIds.length && !sourceIds.some((id) => blocks.some((block) => block.includes(id)))) return no("content_block_cites_other_source");
   const ids = [...new Set([...sourceIds, ...blocks.flatMap((block) => block.match(MESSAGE_ID) ?? [])])];
-  const stored = new Map(ids.map((id) => [id, db.query("SELECT session_id, role FROM messages WHERE id = ?").get(id) as { session_id: string; role: string } | null]));
+  const stored = new Map(ids.map((id) => [id, db.query("SELECT session_id, role, seq FROM messages WHERE id = ?").get(id) as { session_id: string; role: string; seq: number } | null]));
   if ([...stored.values()].some((row) => !row)) return no("source_message_not_found");
   if ([...stored.values()].some((row) => row!.session_id !== sessionID)) return no("source_message_in_other_session");
   if ((source.match(/\bses_[A-Za-z0-9]+/g) ?? []).some((id) => id !== sessionID)) return no("source_message_in_other_session");
+  if (scope && ids.some((id) => scope.contextIds.has(id))) return no("source_in_context_only");
+  if (scope && fact.kind !== "knowledge" && ids.some((id) => stored.get(id)!.seq < scope.fromSeq || stored.get(id)!.seq > scope.toSeq)) return no("source_outside_new_messages");
   if (fact.kind !== "knowledge") {
     if (!sourceIds.length) return no("decision_or_preference_needs_a_message_source");
     if (sourceIds.some((id) => stored.get(id)!.role !== "user")) return no("source_is_not_a_user_message");
