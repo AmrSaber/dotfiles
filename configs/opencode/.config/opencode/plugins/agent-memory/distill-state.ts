@@ -97,6 +97,50 @@ export function pendingSessions(db: Database, now: number, options: { all?: bool
   return rows.map((row) => ({ sessionId: row.session_id, pending: row.pending, oldestTs: row.oldest_ts }));
 }
 
+export const DEFAULT_IDLE_MIN = 30;
+export const DEFAULT_TURNS = 5;
+
+function positive(value: string | undefined, fallback: number): number {
+  const number = Number(value);
+  return Number.isFinite(number) && number > 0 ? number : fallback;
+}
+
+export function idleLimitMs(): number {
+  return positive(process.env.AGENT_MEMORY_DISTILL_IDLE_MIN, DEFAULT_IDLE_MIN) * 60_000;
+}
+
+export function turnLimit(): number {
+  return Math.floor(positive(process.env.AGENT_MEMORY_DISTILL_TURNS, DEFAULT_TURNS));
+}
+
+// User messages after the watermark, which count the turns that survive a restart.
+export function pendingTurns(db: Database, sessionId: string): number {
+  return (db.query(`
+    SELECT COUNT(*) AS n FROM messages WHERE session_id = ?1 AND role = 'user' AND seq > COALESCE((SELECT last_seq FROM distill_state WHERE session_id = ?1), 0)
+  `).get(sessionId) as { n: number }).n;
+}
+
+// The sweep's rule: at least two undistilled messages, and either `turns` user messages since the watermark or no message for `idleMs`.
+// Failed sessions and sessions in backoff wait, like in `pendingSessions`.
+export function dueSessions(db: Database, now: number, limits: { idleMs: number; turns: number; maxAgeMs?: number }): PendingSession[] {
+  const rows = db.query(`
+    SELECT session_id, pending, oldest_ts FROM (
+      SELECT m.session_id AS session_id,
+             SUM(m.seq > COALESCE(d.last_seq, 0)) AS pending,
+             SUM(m.seq > COALESCE(d.last_seq, 0) AND m.role = 'user') AS turns,
+             MIN(CASE WHEN m.seq > COALESCE(d.last_seq, 0) THEN m.ts END) AS oldest_ts,
+             MAX(m.ts) AS last_ts,
+             d.status AS status, d.next_try_at AS next_try_at
+      FROM messages m LEFT JOIN distill_state d ON d.session_id = m.session_id
+      GROUP BY m.session_id
+    )
+    WHERE pending >= 2 AND last_ts >= ?1 AND (turns >= ?2 OR last_ts <= ?3)
+      AND (status IS NULL OR status != 'failed') AND (next_try_at IS NULL OR next_try_at <= ?4)
+    ORDER BY oldest_ts
+  `).all(now - (limits.maxAgeMs ?? maxAgeDays() * DAY_MS), limits.turns, now - limits.idleMs, now) as any[];
+  return rows.map((row) => ({ sessionId: row.session_id, pending: row.pending, oldestTs: row.oldest_ts }));
+}
+
 export interface DistillLogRow {
   id: number;
   session_id: string;
@@ -111,6 +155,12 @@ export interface DistillLogRow {
   facts_by_kind_json: string | null;
   rejections_json: string | null;
   error: string | null;
+  steps: number | null;
+  model_calls: number | null;
+  actions_json: string | null;
+  replaced_n: number;
+  removed_n: number;
+  trace_json: string | null;
 }
 
 export interface DistillLogInput {
@@ -126,16 +176,23 @@ export interface DistillLogInput {
   factsByKind: Record<string, number>;
   rejections: unknown[];
   error: string | null;
+  steps?: number;
+  modelCalls?: number;
+  actions?: Record<string, number>;
+  replaced?: number;
+  removed?: number;
+  trace?: string | null;
 }
 
 // A failed log write is logged and swallowed: it must never fail a distill run.
 export function insertLog(row: DistillLogInput) {
   writeOps("distill_log write", (db) => db.query(`
     INSERT INTO distill_log(session_id, from_seq, to_seq, started_at, ms, haiku_ms, episodes_n, facts_written_n, facts_rejected_n,
-      facts_by_kind_json, rejections_json, error)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      facts_by_kind_json, rejections_json, error, steps, model_calls, actions_json, replaced_n, removed_n, trace_json)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `).run(row.sessionId, row.fromSeq, row.toSeq, row.startedAt, row.ms, row.haikuMs, row.episodes, row.factsWritten, row.factsRejected,
-    JSON.stringify(row.factsByKind), JSON.stringify(row.rejections), row.error));
+    JSON.stringify(row.factsByKind), JSON.stringify(row.rejections), row.error, row.steps ?? null, row.modelCalls ?? null,
+    row.actions ? JSON.stringify(row.actions) : null, row.replaced ?? 0, row.removed ?? 0, row.trace ?? null));
 }
 
 export function recentLog(db: Database | undefined, limit: number): DistillLogRow[] {
@@ -149,6 +206,8 @@ export interface DistillSummary {
   failed: Array<{ sessionId: string; error: string | null; attempts: number }>;
   episodes: number;
   factsWrittenWeek: number;
+  factsReplacedWeek: number;
+  factsRemovedWeek: number;
   factsRejectedWeek: number;
   lastErrors: Array<{ at: number; sessionId: string; error: string }>;
 }
@@ -156,13 +215,13 @@ export interface DistillSummary {
 // `db` is memory.db (state, episodes); `ops` is ops.db (the run log), which can be missing.
 export function distillSummary(db: Database, ops: Database | undefined, now = Date.now()): DistillSummary {
   if (!hasTable(db, "distill_state")) {
-    return { backlog: 0, retrying: 0, failed: [], episodes: 0, factsWrittenWeek: 0, factsRejectedWeek: 0, lastErrors: [] };
+    return { backlog: 0, retrying: 0, failed: [], episodes: 0, factsWrittenWeek: 0, factsReplacedWeek: 0, factsRemovedWeek: 0, factsRejectedWeek: 0, lastErrors: [] };
   }
   const one = (sql: string, ...params: number[]) => (db.query(sql).get(...params) as { n: number | null }).n ?? 0;
   const logged = ops && hasTable(ops, "distill_log") ? ops : undefined;
   const week = (logged?.query(`
-    SELECT SUM(facts_written_n) AS written, SUM(facts_rejected_n) AS rejected FROM distill_log WHERE started_at >= ?
-  `).get(now - 7 * DAY_MS) ?? { written: null, rejected: null }) as { written: number | null; rejected: number | null };
+    SELECT SUM(facts_written_n) AS written, SUM(facts_rejected_n) AS rejected, SUM(replaced_n) AS replaced, SUM(removed_n) AS removed FROM distill_log WHERE started_at >= ?
+  `).get(now - 7 * DAY_MS) ?? {}) as { written?: number | null; rejected?: number | null; replaced?: number | null; removed?: number | null };
   return {
     backlog: pendingSessions(db, now, { all: true }).length,
     retrying: one("SELECT COUNT(*) AS n FROM distill_state WHERE status = 'retry'"),
@@ -170,6 +229,8 @@ export function distillSummary(db: Database, ops: Database | undefined, now = Da
       .map((row) => ({ sessionId: row.session_id, error: row.error, attempts: row.attempts })),
     episodes: one("SELECT COUNT(*) AS n FROM episodes"),
     factsWrittenWeek: week.written ?? 0,
+    factsReplacedWeek: week.replaced ?? 0,
+    factsRemovedWeek: week.removed ?? 0,
     factsRejectedWeek: week.rejected ?? 0,
     lastErrors: ((logged?.query("SELECT started_at, session_id, error FROM distill_log WHERE error IS NOT NULL ORDER BY id DESC LIMIT 3").all() ?? []) as any[])
       .map((row) => ({ at: row.started_at, sessionId: row.session_id, error: row.error })),
@@ -181,7 +242,7 @@ export function distillStatusLines(db: Database, ops: Database | undefined, now 
   const lines = [
     `distill: ${distillEnabled() ? "enabled" : "disabled (AGENT_MEMORY_DISTILL)"}, ${s.episodes} episodes, backlog ${s.backlog} session(s), ` +
       `${s.retrying} retrying, ${s.failed.length} failed`,
-    `facts written by the distiller, last 7 days: ${s.factsWrittenWeek} written, ${s.factsRejectedWeek} rejected`,
+    `facts changed by the distiller, last 7 days: ${s.factsWrittenWeek} written, ${s.factsReplacedWeek} replaced, ${s.factsRemovedWeek} removed, ${s.factsRejectedWeek} rejected`,
   ];
   for (const failed of s.failed) lines.push(`  failed ${failed.sessionId} after ${failed.attempts} attempts: ${failed.error ?? "?"} (retry with: cli.ts distill --session ${failed.sessionId})`);
   for (const error of s.lastErrors) lines.push(`  error ${new Date(error.at).toISOString().slice(0, 19)} ${error.sessionId}: ${error.error.slice(0, 120)}`);

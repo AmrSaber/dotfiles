@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { openDb, SCHEMA_VERSION, upsertMessages } from "../plugins/agent-memory/db";
 import { insertLog, recentLog } from "../plugins/agent-memory/distill-state";
 import { insertRun, lastEntryHits, type RunRecord } from "../plugins/agent-memory/injection";
-import { closeOps, openOpsDb, opsHandle, pruneOps, retentionDays } from "../plugins/agent-memory/ops-db";
+import { closeOps, openOpsDb, opsHandle, opsSchemaVersion, pruneOps, retentionDays } from "../plugins/agent-memory/ops-db";
 import { logPath, opsDbPath } from "../plugins/agent-memory/paths";
 import { registerTools } from "../plugins/agent-memory/tools";
 import { useScratchDir } from "./agent-memory-helpers";
@@ -54,7 +54,7 @@ test("a fresh install creates the log tables only in ops.db", () => {
   const ops = openOpsDb();
   expect(tablesOf(ops)).toEqual(expect.arrayContaining(["injection_log", "distill_log", "meta"]));
   expect((ops.query("PRAGMA journal_mode").get() as any).journal_mode).toBe("wal");
-  expect(ops.query("SELECT value FROM meta WHERE key='schema_version'").get()).toEqual({ value: "1" });
+  expect(ops.query("SELECT value FROM meta WHERE key='schema_version'").get()).toEqual({ value: "2" });
   ops.close();
 });
 
@@ -216,13 +216,30 @@ test("doctor, injections and ops status/prune work against ops.db", () => {
   ops.query("INSERT INTO distill_log(session_id, started_at) VALUES ('s',?)").run(Date.now() - 200 * DAY);
   ops.close();
 
-  expect(cli("doctor").out).toMatch(/ok {3}ops db: integrity ok, schema 1 \(expected 1\), 2 injection_log \+ 1 distill_log rows/);
+  expect(cli("doctor").out).toMatch(/ok {3}ops db: integrity ok, schema 2 \(expected 2\), 2 injection_log \+ 1 distill_log rows/);
   expect(cli("injections").out).toContain("latency over 1 landed LLM runs");
   const status = cli("ops", "status", "--json");
-  expect(JSON.parse(status.out)).toMatchObject({ schemaVersion: 1, tables: { injection_log: { rows: 2 }, distill_log: { rows: 1 } } });
+  expect(JSON.parse(status.out)).toMatchObject({ schemaVersion: 2, tables: { injection_log: { rows: 2 }, distill_log: { rows: 1 } } });
   expect(cli("ops", "prune", "--days", "0").out).toContain("nothing deleted");
   expect(cli("ops", "prune").out).toContain("deleted 1 injection_log and 1 distill_log rows older than 90 days");
   expect(JSON.parse(cli("ops", "status", "--json").out).tables.injection_log.rows).toBe(1);
   expect(cli("ops", "bogus").code).toBe(1);
   expect(existsSync(opsDbPath())).toBe(true);
+});
+
+test("a v1 ops.db gains the agent distiller columns and keeps its rows", () => {
+  const path = join(scratch.dir(), "ops.db");
+  const old = new Database(path, { create: true });
+  old.run("CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL); INSERT INTO meta VALUES ('schema_version', '1')");
+  old.run("CREATE TABLE injection_log (id INTEGER PRIMARY KEY, session_id TEXT NOT NULL, message_id TEXT, trigger TEXT NOT NULL, started_at INTEGER NOT NULL, landed_at INTEGER, haiku_ms INTEGER, search_ms INTEGER, total_ms INTEGER, skipped_reason TEXT, query_json TEXT, hit_ids_json TEXT, kept_ids_json TEXT, new_ids_json TEXT, hits_json TEXT, injected_chars INTEGER NOT NULL DEFAULT 0, landed_before_turn_end INTEGER, error TEXT)");
+  old.run("CREATE TABLE distill_log (id INTEGER PRIMARY KEY, session_id TEXT NOT NULL, from_seq INTEGER, to_seq INTEGER, started_at INTEGER NOT NULL, ms INTEGER, haiku_ms INTEGER, episodes_n INTEGER NOT NULL DEFAULT 0, facts_written_n INTEGER NOT NULL DEFAULT 0, facts_rejected_n INTEGER NOT NULL DEFAULT 0, facts_by_kind_json TEXT, rejections_json TEXT, error TEXT)");
+  old.run("INSERT INTO distill_log(session_id, started_at) VALUES ('s', 5)");
+  old.close();
+  const ops = openOpsDb(path);
+  const columns = (ops.query("PRAGMA table_info(distill_log)").all() as Array<{ name: string }>).map((c) => c.name);
+  expect(columns).toEqual(expect.arrayContaining(["steps", "model_calls", "actions_json", "replaced_n", "removed_n", "trace_json"]));
+  expect(ops.query("SELECT session_id, replaced_n, steps FROM distill_log").all()).toEqual([{ session_id: "s", replaced_n: 0, steps: null }]);
+  expect(opsSchemaVersion(ops)).toBe(2);
+  ops.close();
+  openOpsDb(path).close();
 });

@@ -5,7 +5,7 @@ import { logLine } from "./log";
 import { opsDbPath } from "./paths";
 
 // ops.db holds the two run logs. They are write-heavy, disposable and pruned, so they live apart from memory.db.
-export const OPS_SCHEMA_VERSION = 1;
+export const OPS_SCHEMA_VERSION = 2;
 export const LOG_TABLES = ["injection_log", "distill_log"] as const;
 type LogTable = (typeof LOG_TABLES)[number];
 
@@ -34,10 +34,9 @@ export function openOpsDb(path = opsDbPath(), options: { readonly?: boolean } = 
     db.run("PRAGMA synchronous = NORMAL");
     db.transaction(() => {
       db.run("CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)");
-      if (opsSchemaVersion(db) < 1) {
-        db.run(SCHEMA_V1);
-        db.run(`INSERT INTO meta(key, value) VALUES('schema_version', '${OPS_SCHEMA_VERSION}') ON CONFLICT(key) DO UPDATE SET value=excluded.value`);
-      }
+      if (opsSchemaVersion(db) < 1) db.run(SCHEMA_V1);
+      if (opsSchemaVersion(db) < 2) migrateV2(db);
+      db.run(`INSERT INTO meta(key, value) VALUES('schema_version', '${OPS_SCHEMA_VERSION}') ON CONFLICT(key) DO UPDATE SET value=excluded.value`);
     }).immediate();
   } catch (error) {
     db.close();
@@ -92,6 +91,18 @@ const SCHEMA_V1 = `
   );
   CREATE INDEX IF NOT EXISTS distill_log_session_idx ON distill_log(session_id, id);
 `;
+
+// The agent distiller logs what each run did: model steps and calls, action counts, changed paragraphs and a compact trace.
+const DISTILL_AGENT_COLUMNS = [
+  "steps INTEGER", "model_calls INTEGER", "actions_json TEXT", "replaced_n INTEGER NOT NULL DEFAULT 0", "removed_n INTEGER NOT NULL DEFAULT 0", "trace_json TEXT",
+];
+
+function migrateV2(db: Database) {
+  const have = new Set((db.query("PRAGMA table_info(distill_log)").all() as Array<{ name: string }>).map((column) => column.name));
+  for (const column of DISTILL_AGENT_COLUMNS) {
+    if (!have.has(column.split(" ")[0])) db.run(`ALTER TABLE distill_log ADD COLUMN ${column}`);
+  }
+}
 
 // ---- shared handle for the plugin process ---------------------------------------------------------
 
