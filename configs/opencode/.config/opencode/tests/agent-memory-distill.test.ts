@@ -768,3 +768,20 @@ test("episode scores are aligned to the message index so a small episodes index 
   expect(alignEpisodeScores([msg(-5)], strong)).toBe(strong);
   expect(alignEpisodeScores([], [epi(-1)])[0].score).toBe(-1);
 });
+
+test("a periodic sweep retries a session whose backoff passed while no timer was alive", async () => {
+  seed("sretry", 4);
+  const db = openDb();
+  db.run("INSERT OR REPLACE INTO distill_state(session_id, last_seq, status, attempts, next_try_at, updated_at) VALUES ('sretry', 0, 'retry', 2, ?, ?)", [Date.now() + 120, Date.now()]);
+  db.close();
+  let calls = 0;
+  const handle = await startDistill(eventsContext(), {
+    sweep: true, concurrency: 1, sweepIntervalMs: 60,
+    generate: async () => { calls++; return reply({}); },
+  });
+  expect(calls).toBe(0);
+  await Bun.sleep(400);
+  await handle.idle();
+  expect(calls).toBeGreaterThan(0);
+  expect(state("sretry")?.status).toBe("ok");
+});

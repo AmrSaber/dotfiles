@@ -491,6 +491,7 @@ function destructive(before: string, after: string): boolean {
 
 export interface DistillOptions {
   retryDelayMs?: number;
+  sweepIntervalMs?: number;
   generate?: DistillDeps["generate"];
   capture?: DistillDeps["capture"];
   now?: () => number;
@@ -526,7 +527,14 @@ export async function registerDistill(ctx: Plugin.Context, options: DistillOptio
   const events = subscribeTurnEnds(ctx, lifetime.signal, options.retryDelayMs ?? 1000, (event) => {
     if (event.type === "session.execution.succeeded" && distillEnabled()) trigger(event.data.sessionID, true);
   });
-  if (options.sweep !== false) startupSweep();
+  if (options.sweep !== false) {
+    startupSweep();
+    // Backoff timers die with the process, so a restart strands sessions that were waiting to retry.
+    // Re-sweeping periodically also picks up sessions whose next_try_at has passed.
+    const interval = setInterval(startupSweep, options.sweepIntervalMs ?? 60_000);
+    interval.unref?.();
+    lifetime.signal.addEventListener("abort", () => clearInterval(interval), { once: true });
+  }
 
   return {
     idle: () => (active() ? new Promise<void>((resolve) => settled.push(resolve)) : Promise.resolve()),
