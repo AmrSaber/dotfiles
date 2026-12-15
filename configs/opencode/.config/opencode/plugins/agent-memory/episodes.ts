@@ -24,7 +24,7 @@ export interface EpisodeRow {
 }
 
 // Episodes rank above facts (1.1) and messages with an equal bm25 score: they are the distilled summary of both.
-const EPISODE_BOOST = 1.2;
+export const EPISODE_BOOST = 1.2;
 const SUMMARY_CHARS = 600;
 
 export function episodeKey(sessionId: string, fromSeq: number, toSeq: number, title: string): string {

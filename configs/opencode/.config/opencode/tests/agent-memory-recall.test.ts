@@ -8,7 +8,7 @@ import { buildPrompt, parseRecallJson } from "../plugins/agent-memory/haiku";
 import { latencyStats, recentRuns, renderBlock, selectHits, type StoredHit } from "../plugins/agent-memory/injection";
 import { resolveFastModel } from "../plugins/agent-memory/model";
 import { registerRecall, validKept } from "../plugins/agent-memory/recall";
-import { factHitsAsHits } from "../plugins/agent-memory/facts";
+import { alignFactScores } from "../plugins/agent-memory/facts";
 import { writeFact } from "../plugins/agent-memory/facts-write";
 import { useScratchDir } from "./agent-memory-helpers";
 
@@ -117,7 +117,7 @@ test("v1 and v2 databases migrate to v4 idempotently and keep their data", () =>
   db.query("UPDATE meta SET value='1' WHERE key='schema_version'").run();
   db.close();
   const migrated = openDb();
-  expect(schemaVersion(migrated)).toBe(5);
+  expect(schemaVersion(migrated)).toBe(6);
   expect((migrated.query("SELECT COUNT(*) AS n FROM messages").get() as any).n).toBe(1);
   expect(migrated.query("SELECT COUNT(*) AS n FROM injection_log").get()).toEqual({ n: 0 });
   migrated.close();
@@ -130,10 +130,10 @@ test("v1 and v2 databases migrate to v4 idempotently and keep their data", () =>
   v2.query("UPDATE meta SET value='2' WHERE key='schema_version'").run();
   v2.close();
   const upgraded = openDb();
-  expect(schemaVersion(upgraded)).toBe(5);
+  expect(schemaVersion(upgraded)).toBe(6);
   expect(upgraded.query("SELECT kept_ids_json, hits_json FROM injection_log").get()).toEqual({ kept_ids_json: null, hits_json: null });
   upgraded.close();
-  expect(schemaVersion(openDb())).toBe(5);
+  expect(schemaVersion(openDb())).toBe(6);
 });
 
 // ---- the worker, end to end with a fake context ----------------------------------------------
@@ -303,7 +303,7 @@ test("fact hits merge into recall: formatted by path and heading, ranked with me
 });
 
 test("a fact outscores an equal message in recall ranking and renders without a messageId", () => {
-  const [factHit] = factHitsAsHits([{ path: "a.md", heading: "H", ord: 0, snippet: "s", score: -6, mtime: 1 }]);
+  const [factHit] = alignFactScores([hit("m1", -6)], [], [{ path: "a.md", heading: "H", ord: 0, snippet: "s", score: 3, mtime: 1 }]);
   expect(factHit.score).toBeLessThan(-6);
   expect(selectHits([hit("m1", -6), factHit]).map((h) => h.messageId)).toEqual(["fact:a.md#0", "m1"]);
   const { block } = renderBlock([{ messageId: "fact:a.md#0", sessionId: "", ts: 0, role: "fact", title: "H", snippet: "text", fact: { path: "a.md", heading: "H" } }]);

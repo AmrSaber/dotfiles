@@ -1,7 +1,6 @@
 import { appendFileSync, existsSync, lstatSync, mkdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname, isAbsolute, join } from "node:path";
-import { openDb } from "./db";
-import { indexFile, parseFrontMatter, sha } from "./facts";
+import { parseFrontMatter, sha } from "./facts";
 import { lockWithTimeout } from "./lock";
 import { logLine } from "./log";
 import { factsLockPath, factsWriteLogPath } from "./paths";
@@ -25,7 +24,7 @@ export type WriteFactResult = { ok: true; path: string; mode: string; changed: b
 
 const SOURCE = /\[source:[^\]\n]*?\d{4}-\d{2}-\d{2}\s*\]/;
 const BAD_DESCRIPTION = /^\s*(use when|use this to|read when)\b/i;
-const EXCERPT_CHARS = 300;
+const EXCERPT_CHARS = 1000;
 
 const fail = (error: string, fix: string): Rejected => ({ ok: false, error, fix });
 
@@ -66,7 +65,7 @@ function checkInput(input: WriteFactInput): { ok: true; absolute: string } | Rej
   return { ok: true, absolute: join(input.root, ...segments) };
 }
 
-// Runs under the lock: read, validate, write, index, log.
+// Runs under the lock: read, validate, write, log.
 function apply(input: WriteFactInput, absolute: string): WriteFactResult {
   const { path, mode } = input;
   const existing = existsSync(absolute) ? readFileSync(absolute, "utf8") : undefined;
@@ -105,7 +104,6 @@ function apply(input: WriteFactInput, absolute: string): WriteFactResult {
     throw error;
   }
   const mtime = statSync(absolute).mtimeMs;
-  indexNow(path, next, mtime);
   record(input, existing, next);
   return { ok: true, path, mode, changed: true, mtime, bytes: Buffer.byteLength(next) };
 }
@@ -116,10 +114,10 @@ const words = (text: string) => new Set(text.replace(/\[source:[^\]]*\]/g, " ").
 
 // Overlap coefficient on content words, so a short restatement of a long paragraph still counts.
 // shortcut: lexical only, so a paraphrase with different words slips through; upgrade with embeddings if it matters.
-function nearDuplicate(existing: string, added: string): string | undefined {
+export function nearDuplicate(existing: string, added: string, separator = /\n{2,}/): string | undefined {
   const mine = words(added);
   if (mine.size < 6) return undefined;
-  for (const paragraph of existing.split(/\n{2,}/)) {
+  for (const paragraph of existing.split(separator)) {
     const theirs = words(paragraph);
     if (theirs.size < 6) continue;
     let shared = 0;
@@ -165,15 +163,6 @@ function insert(existing: string, added: string, heading?: string): string {
   const before = lines.slice(0, end).join("\n").replace(/\s*$/, "");
   const after = lines.slice(end).join("\n");
   return `${before}\n\n${added}\n${after ? `\n${after}` : ""}`;
-}
-
-function indexNow(path: string, content: string, mtime: number) {
-  const db = openDb();
-  try {
-    indexFile(db, path, content, mtime);
-  } finally {
-    db.close();
-  }
 }
 
 function record(input: WriteFactInput, before: string | undefined, after: string) {

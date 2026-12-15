@@ -5,7 +5,7 @@ import { fileURLToPath } from "node:url";
 import { dbExists, openDb } from "./db";
 import { takeDistillWarning } from "./distill-state";
 import { alignEpisodeScores, searchEpisodes } from "./episodes";
-import { factHitsAsHits, searchFacts, syncFacts } from "./facts";
+import { alignFactScores, searchFacts } from "./facts";
 import { isDisabled, subscribeTurnEnds } from "./events";
 import { readFlag, writeFlag } from "./flags";
 import { cheapTerms, gateReason, RECALL_KEY, stripSlackPrefix } from "./gate";
@@ -16,7 +16,7 @@ import {
 } from "./injection";
 import { logLine } from "./log";
 import { resolveFastModel } from "./model";
-import { search } from "./search";
+import { search, type Hit } from "./search";
 import { fromAssistantParts } from "./text";
 
 export interface RecallOptions {
@@ -224,7 +224,7 @@ export async function registerRecall(ctx: Plugin.Context, options: RecallOptions
       const searchStart = now();
       const messageHits = search(reader(), { terms: query.fts, excludeSession: sessionID, perSessionCap: 2, before: Date.now(), limit: CANDIDATES });
       const episodeHits = alignEpisodeScores(messageHits, searchEpisodes(reader(), { terms: query.fts, excludeSession: sessionID, before: Date.now(), limit: CANDIDATES }));
-      const hits = [...messageHits, ...episodeHits, ...factCandidates(query.fts)]
+      const hits = [...messageHits, ...episodeHits, ...factCandidates(query.fts, messageHits, episodeHits)]
         .sort((a, b) => a.score - b.score).slice(0, CANDIDATES);
       searchMs = now() - searchStart;
       if (isStale(state, job)) return { haikuMs, searchMs, query, skippedReason: "superseded" };
@@ -238,11 +238,10 @@ export async function registerRecall(ctx: Plugin.Context, options: RecallOptions
     return merge(sessionID, state, job, kept, fresh, { haikuMs, searchMs, query });
   }
 
-  // The facts index follows the files, so sync first; syncing is throttled and a failure only loses fact hits.
-  function factCandidates(terms: string[]) {
+  // A failure only loses fact hits.
+  function factCandidates(terms: string[], messageHits: Hit[], episodeHits: Hit[]) {
     try {
-      syncFacts(writer());
-      return factHitsAsHits(searchFacts(reader(), { terms, limit: CANDIDATES }));
+      return alignFactScores(messageHits, episodeHits, searchFacts({ terms, limit: CANDIDATES }));
     } catch (error) {
       logLine("ERROR", `recall: facts search failed: ${String(error)}`);
       return [];

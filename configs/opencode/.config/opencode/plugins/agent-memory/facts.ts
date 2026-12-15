@@ -1,14 +1,13 @@
-import type { Database } from "bun:sqlite";
 import { createHash } from "node:crypto";
 import { readdirSync, readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { isAbsolute, join, relative, resolve } from "node:path";
-import { buildMatch, collectTerms, makeSnippet, type Hit } from "./search";
-import { expandIdentifiers, redact } from "./text";
+import { collectTerms, makeSnippet, type Hit } from "./search";
+import { expandIdentifiers, identifierWords, redact } from "./text";
+import { EPISODE_BOOST } from "./episodes";
 import type { Fact } from "./facts-rules";
 
 export const CHUNK_CHARS = 1500;
-const SYNC_THROTTLE_MS = 2000;
 
 export interface Chunk {
   heading: string;
@@ -21,7 +20,7 @@ export interface FactHit {
   heading: string;
   ord: number;
   snippet: string;
-  // bm25: negative, lower is better.
+  // Weighted count of matched terms: higher is better.
   score: number;
   mtime: number;
 }
@@ -121,111 +120,118 @@ function splitText(text: string, max: number): string[] {
   return parts;
 }
 
-// Index one file's content. Chunks are replaced as a unit.
-export function indexFile(db: Database, path: string, content: string, mtime: number) {
-  const { description, body } = parseFrontMatter(content);
-  const chunks = chunkBody(body);
-  const insert = db.query("INSERT INTO fact_chunks(path, heading, ord, text, fts_text, hash) VALUES (?, ?, ?, ?, ?, ?)");
-  db.transaction(() => {
-    db.query("DELETE FROM fact_chunks WHERE path = ?").run(path);
-    db.query(`
-      INSERT INTO fact_files(path, mtime, hash, description) VALUES (?, ?, ?, ?)
-      ON CONFLICT(path) DO UPDATE SET mtime = excluded.mtime, hash = excluded.hash, description = excluded.description
-    `).run(path, mtime, sha(content), description ?? null);
-    for (const chunk of chunks) {
-      const indexed = expandIdentifiers(redact([description, chunk.heading, chunk.text].filter(Boolean).join("\n")));
-      insert.run(path, chunk.heading, chunk.ord, chunk.text, indexed, sha(indexed));
+interface CachedFile {
+  mtime: number;
+  size: number;
+  description?: string;
+  chunks: SearchChunk[];
+}
+
+interface SearchChunk extends Chunk {
+  // Lower-cased description, heading and path: a match here ranks higher.
+  meta: string;
+  // Lower-cased redacted text with identifiers also split into words, so "agent core scorer" finds AgentCoreScorer.
+  haystack: string;
+  text: string;
+}
+
+// Per facts directory: parsed files by relative path. Entries are validated by mtime and size on every query.
+const cache = new Map<string, Map<string, CachedFile>>();
+
+const MAX_TERMS = 20;
+const MAX_COUNT = 5;
+const META_BOOST = 1.5;
+
+// Grep the Markdown directly: stat every file, re-chunk only the changed ones, then score the chunks.
+// A manual edit shows on the next query because nothing is throttled.
+export function searchFacts(input: { terms: string[]; includeAll?: boolean; limit?: number; root?: string }): FactHit[] {
+  const terms = collectTerms({ terms: input.terms }).slice(0, MAX_TERMS).map((raw) => {
+    const term = raw.replace(/\*$/, "").toLowerCase().slice(0, 100);
+    return { term, alternatives: [term, ...(identifierWords(raw).length ? [identifierWords(raw).join(" ")] : [])] };
+  }).filter((group) => group.term);
+  if (!terms.length) return [];
+  const limit = Math.min(50, Math.max(1, Math.floor(input.limit ?? 10)));
+  const includeAll = input.includeAll ?? false;
+  const root = input.root ?? factsDirectory();
+  const snippetTerms = terms.flatMap((group) => group.alternatives);
+
+  const hits: FactHit[] = [];
+  for (const [path, file] of loadFiles(root)) {
+    for (const chunk of file.chunks) {
+      const score = scoreChunk(chunk, terms, includeAll);
+      if (score <= 0) continue;
+      hits.push({ path, heading: chunk.heading, ord: chunk.ord, score, mtime: file.mtime, snippet: makeSnippet(chunk.text, snippetTerms) });
     }
-  }).immediate();
+  }
+  return hits.sort((a, b) => b.score - a.score || a.path.localeCompare(b.path) || a.ord - b.ord).slice(0, limit);
 }
 
-export function removeFile(db: Database, path: string) {
-  db.transaction(() => {
-    db.query("DELETE FROM fact_chunks WHERE path = ?").run(path);
-    db.query("DELETE FROM fact_files WHERE path = ?").run(path);
-  }).immediate();
+function scoreChunk(chunk: SearchChunk, terms: Array<{ alternatives: string[] }>, includeAll: boolean): number {
+  let total = 0;
+  for (const group of terms) {
+    const count = Math.max(...group.alternatives.map((alternative) => countOf(chunk.haystack, alternative)));
+    const inMeta = group.alternatives.some((alternative) => chunk.meta.includes(alternative));
+    if (!count && !inMeta) {
+      if (includeAll) return 0;
+      continue;
+    }
+    total += (1 + Math.log(Math.max(1, count))) * (inMeta ? META_BOOST : 1);
+  }
+  return total;
 }
 
-const lastSync = new Map<string, number>();
+function countOf(haystack: string, needle: string): number {
+  let count = 0;
+  for (let at = haystack.indexOf(needle); at >= 0 && count < MAX_COUNT; at = haystack.indexOf(needle, at + needle.length)) count++;
+  return count;
+}
 
-// Bring the index in line with the files: add, update and remove by mtime, then content hash.
-// Throttled so a burst of recall runs scans once; `force` skips the throttle only.
-export function syncFacts(db: Database, options: { root?: string; force?: boolean } = {}): { added: number; updated: number; removed: number } {
-  const result = { added: 0, updated: 0, removed: 0 };
-  const root = options.root ?? factsDirectory();
-  const key = `${db.filename}\0${root}`;
-  const now = Date.now();
-  if (!options.force && now - (lastSync.get(key) ?? 0) < SYNC_THROTTLE_MS) return result;
-  lastSync.set(key, now);
-
-  const known = new Map((db.query("SELECT path, mtime, hash FROM fact_files").all() as Array<{ path: string; mtime: number; hash: string }>)
-    .map((row) => [row.path, row]));
+function loadFiles(root: string): Map<string, CachedFile> {
+  const known = cache.get(root) ?? new Map<string, CachedFile>();
+  const current = new Map<string, CachedFile>();
   for (const absolute of listFactPaths(root)) {
     const path = relative(root, absolute).split("\\").join("/");
-    let mtime: number;
-    let content: string;
     try {
-      mtime = statSync(absolute).mtimeMs;
-      const row = known.get(path);
-      if (row && row.mtime === mtime) {
-        known.delete(path);
-        continue;
-      }
-      content = readFileSync(absolute, "utf8");
+      const stat = statSync(absolute);
+      const old = known.get(path);
+      current.set(path, old && old.mtime === stat.mtimeMs && old.size === stat.size ? old : parseFile(path, readFileSync(absolute, "utf8"), stat));
     } catch {
-      continue;
+      // The file vanished between listing and reading; skip it.
     }
-    const row = known.get(path);
-    known.delete(path);
-    if (row && row.hash === sha(content)) {
-      db.query("UPDATE fact_files SET mtime = ? WHERE path = ?").run(mtime, path);
-      continue;
-    }
-    indexFile(db, path, content, mtime);
-    if (row) result.updated++;
-    else result.added++;
   }
-  for (const path of known.keys()) {
-    removeFile(db, path);
-    result.removed++;
-  }
-  return result;
+  cache.set(root, current);
+  return current;
 }
 
-export function searchFacts(db: Database, input: { terms: string[]; includeAll?: boolean; limit?: number }): FactHit[] {
-  const terms = collectTerms({ terms: input.terms });
-  const match = buildMatch(terms, input.includeAll ?? false);
-  if (!match) return [];
-  const limit = Math.min(50, Math.max(1, Math.floor(input.limit ?? 10)));
-  let rows: Array<{ path: string; heading: string; ord: number; text: string; score: number; mtime: number }>;
-  try {
-    rows = db.query(`
-      SELECT c.path, c.heading, c.ord, c.text, f.mtime, bm25(fact_chunks_fts) AS score
-      FROM fact_chunks_fts
-      JOIN fact_chunks c ON c.id = fact_chunks_fts.rowid
-      JOIN fact_files f ON f.path = c.path
-      WHERE fact_chunks_fts MATCH ?
-      ORDER BY score LIMIT ?
-    `).all(match, limit) as typeof rows;
-  } catch (error) {
-    // A database older than schema v4 has no facts index yet.
-    if (/no such table/.test(String(error))) return [];
-    throw error;
-  }
-  return rows.map((row) => ({
-    path: row.path, heading: row.heading, ord: row.ord, score: row.score, mtime: row.mtime,
-    snippet: makeSnippet(redact(row.text), terms),
-  }));
+function parseFile(path: string, content: string, stat: { mtimeMs: number; size: number }): CachedFile {
+  const { description, body } = parseFrontMatter(content);
+  const chunks = chunkBody(body).map((chunk): SearchChunk => {
+    const text = redact(chunk.text);
+    return {
+      ...chunk, text,
+      meta: expandIdentifiers([path, description, chunk.heading].filter(Boolean).join("\n")).toLowerCase(),
+      haystack: expandIdentifiers(text).toLowerCase(),
+    };
+  });
+  return { mtime: stat.mtimeMs, size: stat.size, description, chunks };
 }
 
-// Facts rank slightly above messages with an equal bm25 score: they are curated and distilled.
+// Facts rank slightly above messages with an equal score, and below episodes: they are curated and distilled.
 const FACT_BOOST = 1.1;
 
-// Fact hits shaped like message hits, so recall can rank, filter and dedupe both together.
-export function factHitsAsHits(hits: FactHit[]): Hit[] {
-  return hits.map((hit) => ({
+// Fact hits shaped like message hits, so recall can rank, filter and dedupe all kinds together. Fact scores are
+// weighted term counts (higher is better), so map them onto the bm25 scale (negative, lower is better): the best fact
+// ties with the best message times the boost (or with the best episode, undone of its boost), and the ratios among facts stay.
+export function alignFactScores(messageHits: Hit[], episodeHits: Hit[], factHits: FactHit[]): Hit[] {
+  if (!factHits.length) return [];
+  const best = Math.max(...factHits.map((hit) => hit.score));
+  const anchor = messageHits.length
+    ? Math.min(...messageHits.map((hit) => hit.score))
+    : episodeHits.length ? Math.min(...episodeHits.map((hit) => hit.score)) / EPISODE_BOOST : -1;
+  const target = (anchor < 0 ? anchor : -1) * FACT_BOOST;
+  return factHits.map((hit) => ({
     messageId: `fact:${hit.path}#${hit.ord}`, sessionId: "", sessionTitle: hit.heading, ts: hit.mtime, role: "fact",
-    snippet: hit.snippet, score: hit.score * FACT_BOOST, fact: { path: hit.path, heading: hit.heading },
+    snippet: hit.snippet, score: target * (hit.score / best), fact: { path: hit.path, heading: hit.heading },
   }));
 }
 

@@ -12,8 +12,8 @@ import {
 } from "./distill-state";
 import { insertEpisodes, type EpisodeInput } from "./episodes";
 import { subscribeTurnEnds } from "./events";
-import { factsDirectory, listFacts, parseFrontMatter, searchFacts, syncFacts } from "./facts";
-import { writeFact, type WriteFactInput } from "./facts-write";
+import { factsDirectory, listFacts, parseFrontMatter, searchFacts } from "./facts";
+import { nearDuplicate, writeFact, type WriteFactInput } from "./facts-write";
 import { readFlag } from "./flags";
 import { cheapTerms } from "./gate";
 import { generateText } from "./haiku";
@@ -24,12 +24,14 @@ import { dataDir } from "./paths";
 
 export const CHUNK_CHARS = 12_000;
 const MESSAGE_CHARS = 3000;
-const MAX_FACTS = 3;
+const MAX_FACTS = 2;
 const MAX_EPISODES = 4;
 const PREFERENCES = "User/preferences.md";
 const PREFERENCES_CHARS = 6000;
 const SNIPPETS = 5;
 const KINDS = ["knowledge", "decision", "preference"] as const;
+const EMAIL = /[\w.+-]+@[\w-]+(?:\.[\w-]+)+/;
+const PHONE = /(?<![\w.])(?:\+\d[\d ()-]{7,}\d|\(\d{3}\)\s?\d{3}[- ]\d{4}|\d{3}[-. ]\d{3}[-. ]\d{4})(?![\w-])/;
 const SOURCE_BLOCK = /\[source:[^\]\n]*?\d{4}-\d{2}-\d{2}\s*\]/g;
 // Slack bridge message ids contain underscores (msg_slack_<ts>_<n>).
 const MESSAGE_ID = /\bmsg_[A-Za-z0-9_]*[A-Za-z0-9]/g;
@@ -342,10 +344,9 @@ function factsContext(db: Database, root: string, excerpt: string): FactsContext
   const catalogue = listFacts(root).map((fact) => `- ${relative(root, fact.path)} — ${fact.description ?? "(no description)"}`).join("\n");
   let snippets = "";
   try {
-    syncFacts(db, { root });
     const terms = cheapTerms(excerpt);
     snippets = terms.length
-      ? searchFacts(db, { terms, limit: SNIPPETS }).map((hit) => `- ${hit.path}${hit.heading ? ` › ${hit.heading}` : ""}: ${hit.snippet}`).join("\n")
+      ? searchFacts({ terms, limit: SNIPPETS, root }).map((hit) => `- ${hit.path}${hit.heading ? ` › ${hit.heading}` : ""}: ${hit.snippet}`).join("\n")
       : "";
   } catch (error) {
     logLine("ERROR", `distill: facts search failed: ${String(error)}`);
@@ -384,6 +385,7 @@ async function handleFact(
   if (mode === "replace" && existing !== undefined && !full.has(fact.path)) return reject("replace_not_allowed");
   if (mode === "replace" && existing === undefined) mode = "create";
   if (existing !== undefined && alreadyRecorded(content, existing)) return { ...label, verdict: "noop", reason: "already_recorded" };
+  if (fact.kind === "preference" && mode !== "replace" && restatesPreference(root, content)) return reject("duplicate_of_existing_preference");
   if (mode === "replace" && destructive(existing!, content)) return reject("replace_removes_too_much");
   if (dryRun) return { ...label, verdict: "write", reason: `would ${mode}` };
 
@@ -427,8 +429,14 @@ function validateFact(db: Database, sessionID: string, root: string, today: stri
   if (!concreteSource(source)) return no("source_not_concrete");
   const blocks = fact.content.match(SOURCE_BLOCK) ?? [];
   if (!blocks.some((block) => block.includes(today))) return no("content_lacks_source_with_todays_date");
+  const mode = fact.mode === "create" || fact.mode === "replace" || fact.mode === "append" ? fact.mode : "append";
+  if (mode !== "replace" && undatedParagraph(fact.content)) return no("paragraph_lacks_dated_source");
+  const prose = fact.content.replace(/\[source:[^\]]*\]/g, " ");
+  if (EMAIL.test(prose) || PHONE.test(prose)) return no("contact_details");
 
   const sourceIds = source.match(MESSAGE_ID) ?? [];
+  // The `source` field and the dated block in the content must cite the same message, so the text is traceable.
+  if (sourceIds.length && !sourceIds.some((id) => blocks.some((block) => block.includes(id)))) return no("content_block_cites_other_source");
   const ids = [...new Set([...sourceIds, ...blocks.flatMap((block) => block.match(MESSAGE_ID) ?? [])])];
   const stored = new Map(ids.map((id) => [id, db.query("SELECT session_id, role FROM messages WHERE id = ?").get(id) as { session_id: string; role: string } | null]));
   if ([...stored.values()].some((row) => !row)) return no("source_message_not_found");
@@ -438,7 +446,6 @@ function validateFact(db: Database, sessionID: string, root: string, today: stri
     if (!sourceIds.length) return no("decision_or_preference_needs_a_message_source");
     if (sourceIds.some((id) => stored.get(id)!.role !== "user")) return no("source_is_not_a_user_message");
   }
-  const mode = fact.mode === "create" || fact.mode === "replace" || fact.mode === "append" ? fact.mode : "append";
   return {
     ok: true,
     fact: {
@@ -447,6 +454,18 @@ function validateFact(db: Database, sessionID: string, root: string, today: stri
       heading: typeof fact.heading === "string" && fact.heading.trim() ? fact.heading : undefined,
     },
   };
+}
+
+// Every new paragraph needs its own dated source block, so no statement rides along unsourced. A replace rewrites a whole file, so it is exempt.
+function undatedParagraph(content: string): boolean {
+  return parseFrontMatter(content).body.split(/\n{2,}/).map((paragraph) => paragraph.trim())
+    .some((paragraph) => paragraph && !/^#{1,6}\s[^\n]*$/.test(paragraph) && !paragraph.match(SOURCE_BLOCK));
+}
+
+// The distiller sometimes files a preference under a new heading or another file; compare against every line of the preferences file.
+function restatesPreference(root: string, content: string): boolean {
+  const file = join(root, PREFERENCES);
+  return existsSync(file) && nearDuplicate(readFileSync(file, "utf8"), content, /\n/) !== undefined;
 }
 
 function concreteSource(source: string): boolean {

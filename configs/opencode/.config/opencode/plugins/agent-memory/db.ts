@@ -4,7 +4,7 @@ import { dirname } from "node:path";
 import { dbPath } from "./paths";
 import { expandIdentifiers, redact, type ToolRef } from "./text";
 
-export const SCHEMA_VERSION = 5;
+export const SCHEMA_VERSION = 6;
 
 export interface SessionInput {
   id: string;
@@ -51,7 +51,7 @@ export function schemaVersion(db: Database): number {
 }
 
 function migrate(db: Database) {
-  const migrations: Array<(db: Database) => void> = [migrateV1, migrateV2, migrateV3, migrateV4, migrateV5];
+  const migrations: Array<(db: Database) => void> = [migrateV1, migrateV2, migrateV3, migrateV4, migrateV5, migrateV6];
   // IMMEDIATE so two processes opening a fresh DB cannot both create the schema.
   db.transaction(() => {
     for (let version = schemaVersion(db); version < migrations.length; version++) {
@@ -138,43 +138,9 @@ function migrateV3(db: Database) {
   for (const column of ["kept_ids_json", "new_ids_json", "hits_json"]) db.run(`ALTER TABLE injection_log ADD COLUMN ${column} TEXT`);
 }
 
-// Derived index of the facts Markdown files; the files stay the source of truth, so these tables can be rebuilt.
-function migrateV4(db: Database) {
-  db.run(`
-    CREATE TABLE IF NOT EXISTS fact_files (
-      path TEXT PRIMARY KEY,
-      mtime REAL NOT NULL,
-      hash TEXT NOT NULL,
-      description TEXT
-    );
-    CREATE TABLE IF NOT EXISTS fact_chunks (
-      id INTEGER PRIMARY KEY,
-      path TEXT NOT NULL REFERENCES fact_files(path) ON DELETE CASCADE,
-      heading TEXT NOT NULL,
-      ord INTEGER NOT NULL,
-      text TEXT NOT NULL,
-      fts_text TEXT NOT NULL,
-      hash TEXT NOT NULL,
-      UNIQUE(path, ord)
-    );
-    CREATE VIRTUAL TABLE IF NOT EXISTS fact_chunks_fts USING fts5(
-      fts_text,
-      content='fact_chunks',
-      content_rowid='id',
-      tokenize="porter unicode61 tokenchars '_'"
-    );
-    CREATE TRIGGER IF NOT EXISTS fact_chunks_ai AFTER INSERT ON fact_chunks BEGIN
-      INSERT INTO fact_chunks_fts(rowid, fts_text) VALUES (new.id, new.fts_text);
-    END;
-    CREATE TRIGGER IF NOT EXISTS fact_chunks_ad AFTER DELETE ON fact_chunks BEGIN
-      INSERT INTO fact_chunks_fts(fact_chunks_fts, rowid, fts_text) VALUES ('delete', old.id, old.fts_text);
-    END;
-    CREATE TRIGGER IF NOT EXISTS fact_chunks_au AFTER UPDATE ON fact_chunks BEGIN
-      INSERT INTO fact_chunks_fts(fact_chunks_fts, rowid, fts_text) VALUES ('delete', old.id, old.fts_text);
-      INSERT INTO fact_chunks_fts(rowid, fts_text) VALUES (new.id, new.fts_text);
-    END;
-  `);
-}
+// Facts index tables. They are gone from v6 (the facts are searched in the Markdown files), but a fresh database
+// still runs this step so every version number keeps its meaning; v6 then drops them.
+function migrateV4(_db: Database) {}
 
 // Distiller state: a per-session watermark, the episodes it wrote, and one log row per chunk run.
 function migrateV5(db: Database) {
@@ -235,6 +201,18 @@ function migrateV5(db: Database) {
       error TEXT
     );
     CREATE INDEX IF NOT EXISTS distill_log_session_idx ON distill_log(session_id, id);
+  `);
+}
+
+// The facts search index is dropped: facts are searched in the Markdown files directly.
+function migrateV6(db: Database) {
+  db.run(`
+    DROP TRIGGER IF EXISTS fact_chunks_ai;
+    DROP TRIGGER IF EXISTS fact_chunks_ad;
+    DROP TRIGGER IF EXISTS fact_chunks_au;
+    DROP TABLE IF EXISTS fact_chunks_fts;
+    DROP TABLE IF EXISTS fact_chunks;
+    DROP TABLE IF EXISTS fact_files;
   `);
 }
 

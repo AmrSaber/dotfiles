@@ -288,20 +288,21 @@ test("invalid facts are dropped and logged: no source, assistant-cited decision,
     fact("sa", { content: `old text [source: ${id(1)}, 2020-01-01]` }),
     fact("sa", { kind: "decision", content: dated("https://example.com/x"), source: "https://example.com/x", path: "Tools/d.md" }),
   ];
-  const result = await distillSession(fakeDeps([reply({ facts: bad.slice(0, 3) })]), "sa");
-  expect(result.chunks[0].facts.map((f) => f.reason)).toEqual(["missing_source", "source_not_concrete", "source_is_not_a_user_message"]);
-
-  for (const [i, extra] of [bad.slice(3, 6), bad.slice(6, 8)].entries()) {
+  const reasons: string[] = [];
+  for (let i = 0; i < bad.length; i += 2) {
     const db = openDb(); db.run("UPDATE distill_state SET last_seq = 0 WHERE session_id = 'sa'"); db.close();
-    const r = await distillSession(fakeDeps([reply({ facts: extra })]), "sa");
+    const r = await distillSession(fakeDeps([reply({ facts: bad.slice(i, i + 2) })]), "sa");
     expect(r.chunks[0].facts.every((f) => f.verdict === "reject")).toBe(true);
-    if (i === 0) expect(r.chunks[0].facts.map((f) => f.reason)).toEqual(["source_message_not_found", "source_message_in_other_session", "invalid_kind"]);
-    else expect(r.chunks[0].facts.map((f) => f.reason)).toEqual(["content_lacks_source_with_todays_date", "decision_or_preference_needs_a_message_source"]);
+    reasons.push(...r.chunks[0].facts.map((f) => f.reason!));
   }
+  expect(reasons).toEqual([
+    "missing_source", "source_not_concrete", "source_is_not_a_user_message", "source_message_not_found",
+    "source_message_in_other_session", "invalid_kind", "content_lacks_source_with_todays_date", "decision_or_preference_needs_a_message_source",
+  ]);
   expect(existsSync(root()) ? query("SELECT 1").length && existsSync(join(root(), "Tools/gerrit.md")) : false).toBe(false);
   expect(existsSync(factsWriteLogPath())).toBe(false);
   const rejected = logRows().map((r) => r.facts_rejected_n);
-  expect(rejected).toEqual([3, 3, 2]);
+  expect(rejected).toEqual([2, 2, 2, 2]);
   expect(JSON.parse(logRows()[0].rejections_json)[0]).toMatchObject({ kind: "knowledge", verdict: "reject", reason: "missing_source" });
   expect(distillSummary(openDb()).factsRejectedWeek).toBe(8);
 });
@@ -367,6 +368,43 @@ test("a rewrite that drops most of the file, or targets a file the model never s
   expect(result.chunks[0].facts.map((f) => f.reason)).toEqual(["replace_removes_too_much", "replace_not_allowed"]);
 });
 
+test("guards: contact details, an undated paragraph, a block that cites another message and a restated preference are rejected", async () => {
+  mkdirSync(join(root(), "User"), { recursive: true });
+  writeFileSync(join(root(), "User/preferences.md"), "---\ndescription: \"work with Amr.\"\n---\n\n## Style\n\nKeep answers short and discuss ideas back and forth before writing plans. [source: a/b.md, 2026-11-01]\n");
+  seed("sa", 4);
+  const id = mid("sa", 1);
+  const block = `[source: ${id} in sa, ${today()}]`;
+  const pref = (content: string, over: Record<string, unknown> = {}) => fact("sa", { kind: "preference", path: "User/preferences.md", heading: "Other", content, source: id, ...over });
+  const attempts = [
+    fact("sa", { content: `Mail amr.test@example.com for access. ${block}` }),
+    fact("sa", { content: `Call +44 20 7946 0958 for access. ${block}` }),
+    fact("sa", { content: `First paragraph has a source. ${block}\n\nSecond paragraph has none.` }),
+    fact("sa", { content: `Port is 1. [source: ${mid("sa", 3)} in sa, ${today()}]` }),
+    pref(`Prefers short answers and discussing ideas back and forth before writing any plans. ${block}`),
+  ];
+  const reasons: string[] = [];
+  for (const attempt of attempts) {
+    const db = openDb(); db.run("UPDATE distill_state SET last_seq = 0 WHERE session_id = 'sa'"); db.close();
+    reasons.push((await distillSession(fakeDeps([reply({ facts: [attempt] })]), "sa")).chunks[0].facts[0].reason!);
+  }
+  expect(reasons).toEqual(["contact_details", "contact_details", "paragraph_lacks_dated_source", "content_block_cites_other_source", "duplicate_of_existing_preference"]);
+  expect(existsSync(factsWriteLogPath())).toBe(false);
+  const db = openDb(); db.run("UPDATE distill_state SET last_seq = 0 WHERE session_id = 'sa'"); db.close();
+  const fine = await distillSession(fakeDeps([reply({ facts: [pref(`Never open a pull request without asking first. ${block}`)] })]), "sa");
+  expect(fine.chunks[0].facts[0].verdict).toBe("write");
+});
+
+test("the prompt carries the gate checklist, the examples and the zero-facts default", async () => {
+  seed("sa", 4);
+  const deps = fakeDeps([reply({})]);
+  await distillSession(deps, "sa");
+  for (const phrase of [
+    "Facts (0 to 2)", "ZERO facts", "DIFFERENT session", "NOT be found by reading the repo", "still true next month", "not an assistant proposal",
+    "FULL FILES", "one-task instruction", "GOOD, decision", "BAD: \"the user set `compaction.buffer`", "BAD: a ping cadence",
+    "BAD: \"prefers short replies\"", "BAD: \"make this reply shorter\"",
+  ]) expect(deps.calls[0]).toContain(phrase);
+});
+
 test("an ambiguous remark yields no episode and no fact", async () => {
   seed("sa", 4, { first: "hmm maybe tabs are nicer? not sure" });
   const result = await distillSession(fakeDeps([reply({})]), "sa");
@@ -375,16 +413,16 @@ test("an ambiguous remark yields no episode and no fact", async () => {
   expect(state("sa")!.lastSeq).toBe(4);
 });
 
-test("facts per run are capped at 3 and episodes at 4", async () => {
+test("facts per run are capped at 2 and episodes at 4", async () => {
   seed("sa", 4);
   const facts = ["a", "b", "c", "d", "e"].map((name) => fact("sa", { path: `Tools/${name}.md`, mode: "create", heading: undefined }));
   const episodes = Array.from({ length: 6 }, (_, i) => episode(`Episode ${i}`));
   const result = await distillSession(fakeDeps([reply({ facts, episodes })]), "sa");
   expect(result.episodes).toBe(4);
   expect(episodeCount()).toBe(4);
-  expect(result.factsWritten).toBe(3);
-  expect(result.chunks[0].facts.filter((f) => f.reason === "over_cap")).toHaveLength(2);
-  expect(existsSync(join(root(), "Tools/d.md"))).toBe(false);
+  expect(result.factsWritten).toBe(2);
+  expect(result.chunks[0].facts.filter((f) => f.reason === "over_cap")).toHaveLength(3);
+  expect(existsSync(join(root(), "Tools/c.md"))).toBe(false);
 });
 
 test("dry run reports verdicts and the raw reply and writes nothing", async () => {
@@ -709,7 +747,7 @@ test("a v4 database copy migrates to v5, keeps its data and gets working episode
   copyFileSync(join(scratch.dir(), "memory.db"), copy);
 
   const migrated = openDb(copy);
-  expect(schemaVersion(migrated)).toBe(5);
+  expect(schemaVersion(migrated)).toBe(6);
   expect((migrated.query("SELECT COUNT(*) n FROM messages").get() as any).n).toBe(2);
   migrated.run("INSERT INTO episodes(session_id, title, summary, keywords, from_seq, to_seq, created_at, fts_text, key) VALUES ('s','T','S','k',1,2,1,'zebra','k1')");
   expect(searchEpisodes(migrated, { terms: ["zebra"] })).toHaveLength(1);
@@ -717,7 +755,7 @@ test("a v4 database copy migrates to v5, keeps its data and gets working episode
   expect(searchEpisodes(migrated, { terms: ["zebra"] })).toHaveLength(0);
   expect(pendingSessions(migrated, Date.now() + 10, { maxAgeMs: 1e15 })).toHaveLength(1);
   migrated.close();
-  expect(schemaVersion(openDb(copy))).toBe(5);
+  expect(schemaVersion(openDb(copy))).toBe(6);
 });
 
 test("episode scores are aligned to the message index so a small episodes index is not filtered out", () => {

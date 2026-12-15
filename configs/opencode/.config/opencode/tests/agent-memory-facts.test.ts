@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { existsSync, mkdirSync, readFileSync, statSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { openDb, schemaVersion } from "../plugins/agent-memory/db";
-import { chunkBody, factsDirectory, listFacts, parseFrontMatter, searchFacts, syncFacts, CHUNK_CHARS } from "../plugins/agent-memory/facts";
+import { chunkBody, factsDirectory, listFacts, parseFrontMatter, searchFacts, CHUNK_CHARS } from "../plugins/agent-memory/facts";
 import { agentInstructions, FACTS_RULES, renderCatalogue } from "../plugins/agent-memory/facts-rules";
 import { writeFact } from "../plugins/agent-memory/facts-write";
 import { injectFacts } from "../plugins/agent-memory/index";
@@ -57,7 +57,9 @@ test("chunking by heading keeps the heading path, ignores headings in code fence
   expect(chunkBody("# H\n\n" + "y".repeat(4000)).every((c) => c.text.length <= CHUNK_CHARS)).toBe(true);
 });
 
-test("sync adds, edits and deletes files, and skips hidden files, non-Markdown files and symlinked dirs", () => {
+const find = (...terms: string[]) => searchFacts({ terms });
+
+test("search sees added, edited and deleted files at once, and skips hidden files, non-Markdown files and symlinked dirs", () => {
   put("Tools/gerrit.md", doc("connect to Gerrit", "# SSH\n\nThe port is 29418."));
   put("nofront.md", "# Notes\n\nplain zebra note");
   put(".hidden/secret.md", doc("hidden", "hiddenword"));
@@ -67,63 +69,68 @@ test("sync adds, edits and deletes files, and skips hidden files, non-Markdown f
   writeFileSync(join(outside, "x.md"), doc("outside", "outsideword"));
   symlinkSync(outside, join(root(), "link"));
 
-  const db = openDb();
-  expect(syncFacts(db, { force: true })).toEqual({ added: 2, updated: 0, removed: 0 });
-  expect(searchFacts(db, { terms: ["29418"] })).toMatchObject([{ path: "Tools/gerrit.md", heading: "SSH", ord: 0 }]);
-  expect(searchFacts(db, { terms: ["zebra"] })).toHaveLength(1);
-  for (const word of ["hiddenword", "textword", "outsideword"]) expect(searchFacts(db, { terms: [word] })).toEqual([]);
-  expect((db.query("SELECT description FROM fact_files WHERE path='nofront.md'").get() as any).description).toBeNull();
+  expect(find("29418")).toMatchObject([{ path: "Tools/gerrit.md", heading: "SSH", ord: 0 }]);
+  expect(find("zebra")).toMatchObject([{ path: "nofront.md", heading: "Notes" }]);
+  for (const word of ["hiddenword", "textword", "outsideword"]) expect(find(word)).toEqual([]);
 
   const file = join(root(), "Tools/gerrit.md");
   writeFileSync(file, doc("connect to Gerrit", "# SSH\n\nThe port is now 2222."));
-  utimesSync(file, new Date(), new Date(Date.now() + 5000));
-  expect(syncFacts(db, { force: true })).toMatchObject({ added: 0, updated: 1, removed: 0 });
-  expect(searchFacts(db, { terms: ["29418"] })).toEqual([]);
-  expect(searchFacts(db, { terms: ["2222"] })).toHaveLength(1);
+  expect(find("29418")).toEqual([]);
+  expect(find("2222")).toHaveLength(1);
+
+  put("new.md", doc("d", "# N\n\nbrandnewword"));
+  expect(find("brandnewword")).toHaveLength(1);
 
   unlinkSync(file);
-  expect(syncFacts(db, { force: true })).toMatchObject({ removed: 1 });
-  expect(searchFacts(db, { terms: ["2222"] })).toEqual([]);
-  expect((db.query("SELECT COUNT(*) n FROM fact_chunks").get() as any).n).toBe(1);
-  db.close();
+  expect(find("2222")).toEqual([]);
 });
 
-test("sync matches the description, identifiers and prefixes, and redacts secrets in the indexed text", () => {
-  put("a.md", doc("understand the AgentCoreScorer service", `# Keys\n\nkey AKIAABCDEFGHIJKLMNOP and deployment notes`));
-  const db = openDb();
-  syncFacts(db, { force: true });
-  expect(searchFacts(db, { terms: ["agent core scorer"], includeAll: true })).toHaveLength(1);
-  expect(searchFacts(db, { terms: ["note*"] })).toHaveLength(1);
-  expect(searchFacts(db, { terms: ["akiaabcdefghijklmnop"] })).toEqual([]);
-  expect(searchFacts(db, { terms: ["scorer", "nothing"], includeAll: true })).toEqual([]);
-  expect(searchFacts(db, { terms: [] })).toEqual([]);
-  db.close();
-});
-
-test("sync is throttled to once per 2 s unless forced", () => {
-  const db = openDb();
-  put("a.md", doc("d", "alpha"));
-  expect(syncFacts(db)).toMatchObject({ added: 1 });
-  put("b.md", doc("d", "beta"));
-  expect(syncFacts(db)).toEqual({ added: 0, updated: 0, removed: 0 });
-  expect(searchFacts(db, { terms: ["beta"] })).toEqual([]);
-  expect(syncFacts(db, { force: true })).toMatchObject({ added: 1 });
-  expect(searchFacts(db, { terms: ["beta"] })).toHaveLength(1);
-  db.close();
-});
-
-test("an unchanged mtime skips the file and a touched file with the same content only updates its mtime", () => {
-  const file = put("a.md", doc("d", "alpha"));
-  const db = openDb();
-  syncFacts(db, { force: true });
-  expect(syncFacts(db, { force: true })).toEqual({ added: 0, updated: 0, removed: 0 });
-  const id = () => (db.query("SELECT id FROM fact_chunks").get() as any).id;
-  const before = id();
+test("a file edited with the same size and a new mtime between two queries is re-read, and the same mtime and size is served from the cache", () => {
+  const file = put("a.md", doc("d", "# H\n\nalpha one"));
+  expect(find("alpha")).toHaveLength(1);
+  const { mtime } = statSync(file) as any;
+  writeFileSync(file, doc("d", "# H\n\nbravo one"));
   utimesSync(file, new Date(), new Date(Date.now() + 9000));
-  expect(syncFacts(db, { force: true })).toEqual({ added: 0, updated: 0, removed: 0 });
-  expect(id()).toBe(before);
-  expect((db.query("SELECT mtime FROM fact_files").get() as any).mtime).toBe(statSync(file).mtimeMs);
-  db.close();
+  expect(find("alpha")).toEqual([]);
+  expect(find("bravo")).toHaveLength(1);
+  expect(statSync(file).mtimeMs).not.toBe(mtime);
+  // Same size and mtime: the cache wins, so a swap that keeps both is not seen (documented limit).
+  const stat = statSync(file);
+  writeFileSync(file, doc("d", "# H\n\ncharl one"));
+  utimesSync(file, stat.atime, stat.mtime);
+  expect(find("bravo")).toHaveLength(1);
+});
+
+test("search matches substrings, the description, identifiers and the path, and redacts secrets", () => {
+  put("Tools/a.md", doc("understand the AgentCoreScorer service", `# Keys\n\nkey AKIAABCDEFGHIJKLMNOP and deployment notes`));
+  expect(searchFacts({ terms: ["agent core scorer"], includeAll: true })).toHaveLength(1);
+  expect(find("deploy")).toHaveLength(1);
+  expect(find("note*")).toHaveLength(1);
+  expect(find("tools")).toHaveLength(1);
+  expect(find("akiaabcdefghijklmnop")).toEqual([]);
+  expect(searchFacts({ terms: ["scorer", "nothing"], includeAll: true })).toEqual([]);
+  expect(find("scorer", "nothing")).toHaveLength(1);
+  expect(find()).toEqual([]);
+  expect(find("", "  ", "***", "x".repeat(5000))).toEqual([]);
+});
+
+test("search ranks more matched terms and heading matches higher and returns a snippet around the match", () => {
+  put("a.md", doc("d", "# Other\n\nalpha only\n\n# Alpha beta\n\nalpha and beta together"));
+  put("b.md", doc("d", `# Plain\n\n${"filler ".repeat(100)}alpha`));
+  const hits = find("alpha", "beta");
+  expect(hits[0]).toMatchObject({ path: "a.md", heading: "Alpha beta" });
+  expect(hits.map((hit) => hit.score)).toEqual([...hits.map((hit) => hit.score)].sort((x, y) => y - x));
+  expect(hits.at(-1)!.snippet).toContain("alpha");
+  expect(find("alpha", "beta").length).toBe(3);
+  expect(searchFacts({ terms: ["alpha"], limit: 1 })).toHaveLength(1);
+});
+
+test("a roughly facts-sized directory (22 small files) answers a query in under 20 ms", () => {
+  for (let i = 0; i < 22; i++) put(`Topic${i % 4}/f${i}.md`, doc(`file ${i}`, Array.from({ length: 8 }, (_, h) => `# Section ${h}\n\n${"lorem ipsum dolor ".repeat(40)} marker${i}`).join("\n\n")));
+  find("marker3");
+  const started = performance.now();
+  for (let i = 0; i < 10; i++) find("marker3", "lorem");
+  expect((performance.now() - started) / 10).toBeLessThan(20);
 });
 
 test("catalogue lists each file with its description and flags the missing ones", () => {
@@ -153,9 +160,7 @@ test("create writes the file, indexes it at once and logs the write", async () =
   const result = await create();
   expect(result).toMatchObject({ ok: true, changed: true, path: "Topic/a.md" });
   expect(readFileSync(join(root(), "Topic/a.md"), "utf8")).toContain("Use port 1.");
-  const db = openDb();
-  expect(searchFacts(db, { terms: ["port"] })).toMatchObject([{ path: "Topic/a.md", heading: "Setup" }]);
-  db.close();
+  expect(find("port")).toMatchObject([{ path: "Topic/a.md", heading: "Setup" }]);
   const lines = readFileSync(factsWriteLogPath(), "utf8").trim().split("\n").map((l) => JSON.parse(l));
   expect(lines).toHaveLength(1);
   expect(lines[0]).toMatchObject({ sessionId: "ses_1", actor: "agent", kind: "knowledge", path: "Topic/a.md", mode: "create", shaBefore: null });
@@ -224,10 +229,8 @@ test("append under a heading adds to the end of that section or creates it; repl
   const replaced = await writeFact({ ...base(), path: "t.md", mode: "replace", content: `---\ndescription: decide new t\n---\n\nnew ${SRC}\n` });
   expect(replaced).toMatchObject({ ok: true, changed: true });
   expect(readFileSync(join(root(), "t.md"), "utf8")).not.toContain("first");
-  const db = openDb();
-  expect(searchFacts(db, { terms: ["first"] })).toEqual([]);
-  expect(searchFacts(db, { terms: ["new"] })).toHaveLength(1);
-  db.close();
+  expect(find("first")).toEqual([]);
+  expect(find("new")).toHaveLength(1);
 });
 
 test("a stale baseMtime is rejected with a re-read message and a current one passes", async () => {
@@ -319,22 +322,28 @@ test("the catalogue and instructions are injected only when AGENT_MEMORY_FACTS=o
   }
 });
 
-test("a v3 database migrates to v4 and keeps its data", () => {
+test("a v5 database migrates to v6: the fact tables go, messages and episodes stay", () => {
   const db = openDb();
   db.run("INSERT INTO sessions(id) VALUES ('s')");
   db.run("INSERT INTO messages(id, session_id, seq, role, ts, text, fts_text) VALUES ('m','s',1,'user',1,'keep me','keep me')");
-  db.run("DROP TRIGGER fact_chunks_ai; DROP TRIGGER fact_chunks_ad; DROP TRIGGER fact_chunks_au");
-  db.run("DROP TABLE fact_chunks_fts; DROP TABLE fact_chunks; DROP TABLE fact_files");
-  db.query("UPDATE meta SET value='3' WHERE key='schema_version'").run();
+  db.run("INSERT INTO episodes(session_id, title, summary, from_seq, to_seq, created_at, fts_text, key) VALUES ('s','t','sum',1,1,1,'sum','k')");
+  db.run(`
+    CREATE TABLE fact_files (path TEXT PRIMARY KEY, mtime REAL NOT NULL, hash TEXT NOT NULL, description TEXT);
+    CREATE TABLE fact_chunks (id INTEGER PRIMARY KEY, path TEXT, heading TEXT, ord INTEGER, text TEXT, fts_text TEXT, hash TEXT);
+    CREATE VIRTUAL TABLE fact_chunks_fts USING fts5(fts_text, content='fact_chunks', content_rowid='id');
+    CREATE TRIGGER fact_chunks_ai AFTER INSERT ON fact_chunks BEGIN INSERT INTO fact_chunks_fts(rowid, fts_text) VALUES (new.id, new.fts_text); END;
+    INSERT INTO fact_files VALUES ('a.md', 1, 'h', 'd');
+  `);
+  db.query("UPDATE meta SET value='5' WHERE key='schema_version'").run();
   db.close();
   const migrated = openDb();
-  expect(schemaVersion(migrated)).toBe(5);
+  expect(schemaVersion(migrated)).toBe(6);
+  const names = (migrated.query("SELECT name FROM sqlite_master").all() as any[]).map((row) => row.name);
+  expect(names.filter((name) => name.startsWith("fact_"))).toEqual([]);
   expect((migrated.query("SELECT COUNT(*) n FROM messages").get() as any).n).toBe(1);
-  put("a.md", doc("d", "alpha"));
-  syncFacts(migrated, { force: true });
-  expect(searchFacts(migrated, { terms: ["alpha"] })).toHaveLength(1);
+  expect((migrated.query("SELECT COUNT(*) n FROM episodes").get() as any).n).toBe(1);
   migrated.close();
-  expect(schemaVersion(openDb())).toBe(5);
+  expect(schemaVersion(openDb())).toBe(6);
 });
 
 test("a distiller append that restates existing text is rejected, but the same text from an agent goes through", async () => {
