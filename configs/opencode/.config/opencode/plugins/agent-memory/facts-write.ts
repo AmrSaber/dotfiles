@@ -1,6 +1,7 @@
 import { appendFileSync, existsSync, lstatSync, mkdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname, isAbsolute, join } from "node:path";
 import { parseFrontMatter, sha } from "./facts";
+import { splitParagraphs } from "./facts-paragraphs";
 import { lockWithTimeout } from "./lock";
 import { logLine } from "./log";
 import { factsLockPath, factsWriteLogPath } from "./paths";
@@ -42,15 +43,77 @@ export async function writeFact(input: WriteFactInput): Promise<WriteFactResult>
   }
 }
 
+export interface EditParagraphInput {
+  root: string;
+  path: string;
+  op: "replace" | "remove";
+  // The paragraph number and the text the caller read; the edit applies only while that text is still in the file.
+  paragraph: number;
+  expected: string;
+  // Replacement text for `replace`; the why for `remove`.
+  content?: string;
+  reason?: string;
+  actor: "agent" | "distiller";
+  sessionId?: string;
+  kind?: "knowledge" | "decision" | "preference";
+}
+
+export type EditParagraphResult = { ok: true; path: string; before: string; after: string } | Rejected;
+
+// Replace or remove one paragraph under the facts lock. Everything outside the paragraph, front matter included, stays byte for byte.
+export async function editParagraph(input: EditParagraphInput): Promise<EditParagraphResult> {
+  const located = checkPath(input.root, input.path);
+  if (!located.ok) return located;
+  const release = await lockWithTimeout(factsLockPath(), 5000);
+  if (!release) return fail("Another facts write holds the lock.", "Wait a few seconds and call again.");
+  try {
+    if (!existsSync(located.absolute)) return fail(`${input.path} does not exist.`, "Read the file again.");
+    const existing = readFileSync(located.absolute, "utf8");
+    const paragraphs = splitParagraphs(existing);
+    const same = paragraphs.filter((p) => p.text === input.expected);
+    const target = paragraphs[input.paragraph - 1]?.text === input.expected ? paragraphs[input.paragraph - 1] : same.length === 1 ? same[0] : undefined;
+    if (!target) return fail(same.length > 1 ? "ambiguous_paragraph" : "stale_paragraph", `${input.path} changed since you read it. Read the file again.`);
+    if (target.heading) return fail("heading_not_editable", "Headings stay as they are. Edit the paragraphs under them.");
+    if (input.op === "remove" && paragraphs.filter((p) => !p.heading).length < 2) return fail("would_empty_file", "A file keeps at least one paragraph.");
+    const next = input.op === "replace"
+      ? existing.slice(0, target.start) + input.content! + existing.slice(target.end)
+      : removeBlock(existing, target);
+    if (next === existing) return { ok: true, path: input.path, before: target.text, after: target.text };
+    atomicWrite(located.absolute, next);
+    record({ path: input.path, mode: input.op, actor: input.actor, sessionId: input.sessionId, kind: input.kind ?? "knowledge", paragraph: target.ordinal, reason: input.reason }, existing, next);
+    return { ok: true, path: input.path, before: target.text, after: input.op === "replace" ? input.content! : "" };
+  } catch (error) {
+    return fail(`Write failed: ${String(error)}`, "Check that the facts directory is writable, then retry.");
+  } finally {
+    release();
+  }
+}
+
+// Drop the paragraph and the blank line that separated it, so no double gap is left behind.
+function removeBlock(text: string, target: { start: number; end: number }): string {
+  const before = text.slice(0, target.start);
+  const after = text.slice(target.end).replace(/^\n+/, "");
+  return before && after ? `${before}${after}` : `${before}${after}`.replace(/\s*$/, "\n");
+}
+
 function checkInput(input: WriteFactInput): { ok: true; absolute: string } | Rejected {
-  const { path } = input;
+  const located = checkPath(input.root, input.path);
+  if (!located.ok) return located;
+  if (!SOURCE.test(input.content)) {
+    return fail("The content has no source reference.", "Add `[source: URL, repository path, or message reference, YYYY-MM-DD]` next to the new text. No source means no fact.");
+  }
+  return located;
+}
+
+// A path must stay inside the facts directory, be a visible Markdown file and not go through a symlink.
+export function checkPath(root: string, path: string): { ok: true; absolute: string } | Rejected {
   const segments = path.split("/");
   if (!path || isAbsolute(path) || path.includes("\\") || segments.some((s) => s === ".." || s === "." || !s)) {
     return fail(`Invalid path "${path}".`, "Use a relative path inside the facts directory, such as `Topic/file.md`, without `..`.");
   }
   if (segments.some((s) => s.startsWith("."))) return fail(`Hidden path "${path}".`, "Use a path without segments that start with a dot.");
   if (!path.toLowerCase().endsWith(".md")) return fail(`"${path}" is not a Markdown file.`, "Use a path that ends in `.md`.");
-  let current = input.root;
+  let current = root;
   for (const segment of segments) {
     current = join(current, segment);
     try {
@@ -59,10 +122,7 @@ function checkInput(input: WriteFactInput): { ok: true; absolute: string } | Rej
       break;
     }
   }
-  if (!SOURCE.test(input.content)) {
-    return fail("The content has no source reference.", "Add `[source: URL, repository path, or message reference, YYYY-MM-DD]` next to the new text. No source means no fact.");
-  }
-  return { ok: true, absolute: join(input.root, ...segments) };
+  return { ok: true, absolute: join(root, ...segments) };
 }
 
 // Runs under the lock: read, validate, write, log.
@@ -94,6 +154,12 @@ function apply(input: WriteFactInput, absolute: string): WriteFactResult {
     if (next === existing) return unchanged(path, mode, existing, currentMtime!);
   }
 
+  const mtime = atomicWrite(absolute, next);
+  record(input, existing, next);
+  return { ok: true, path, mode, changed: true, mtime, bytes: Buffer.byteLength(next) };
+}
+
+function atomicWrite(absolute: string, next: string): number {
   mkdirSync(dirname(absolute), { recursive: true });
   const temp = join(dirname(absolute), `.${process.pid}.${Math.random().toString(36).slice(2)}.tmp`);
   try {
@@ -103,9 +169,7 @@ function apply(input: WriteFactInput, absolute: string): WriteFactResult {
     try { unlinkSync(temp); } catch {}
     throw error;
   }
-  const mtime = statSync(absolute).mtimeMs;
-  record(input, existing, next);
-  return { ok: true, path, mode, changed: true, mtime, bytes: Buffer.byteLength(next) };
+  return statSync(absolute).mtimeMs;
 }
 
 const STOP = new Set("the a an and or of to in on for is are was were be it this that with as by at from".split(" "));
@@ -165,7 +229,18 @@ function insert(existing: string, added: string, heading?: string): string {
   return `${before}\n\n${added}\n${after ? `\n${after}` : ""}`;
 }
 
-function record(input: WriteFactInput, before: string | undefined, after: string) {
+interface AuditMeta {
+  path: string;
+  mode: string;
+  actor: string;
+  sessionId?: string;
+  kind?: string;
+  // Paragraph edits only: the paragraph number and, for a removal, why.
+  paragraph?: number;
+  reason?: string;
+}
+
+function record(input: AuditMeta, before: string | undefined, after: string) {
   try {
     let start = 0;
     const old = before ?? "";
@@ -174,7 +249,8 @@ function record(input: WriteFactInput, before: string | undefined, after: string
     while (tail < old.length - start && tail < after.length - start && old.at(-1 - tail) === after.at(-1 - tail)) tail++;
     const entry = {
       ts: new Date().toISOString(), sessionId: input.sessionId ?? null, actor: input.actor, kind: input.kind ?? "knowledge",
-      path: input.path, mode: input.mode, bytes: Buffer.byteLength(after),
+      path: input.path, mode: input.mode, ...(input.paragraph === undefined ? {} : { paragraph: input.paragraph }),
+      ...(input.reason === undefined ? {} : { reason: input.reason }), bytes: Buffer.byteLength(after),
       shaBefore: before === undefined ? null : sha(before), shaAfter: sha(after),
       before: old.slice(start, old.length - tail).slice(0, EXCERPT_CHARS),
       after: after.slice(start, after.length - tail).slice(0, EXCERPT_CHARS),
