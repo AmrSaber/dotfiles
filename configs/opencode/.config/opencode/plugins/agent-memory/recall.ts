@@ -3,6 +3,7 @@ import type { Database } from "bun:sqlite";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { dbExists, openDb } from "./db";
+import { distillCommand } from "./distill-command";
 import { takeDistillWarning } from "./distill-state";
 import { alignEpisodeScores, searchEpisodes } from "./episodes";
 import { alignFactScores, searchFacts } from "./facts";
@@ -115,7 +116,7 @@ export async function registerRecall(ctx: Plugin.Context, options: RecallOptions
   const commands = await ctx.command.transform((editor) => {
     editor.add({
       name: "memory",
-      description: "Turn automatic memory recall on or off for this session: /memory [on|off|status]",
+      description: "Turn automatic memory recall on or off for this session, or distill it now: /memory [on|off|status|distill]",
       execute: async ({ sessionID, prompt }) => memoryCommand(sessionID, prompt?.text ?? ""),
     });
   });
@@ -373,6 +374,7 @@ export async function registerRecall(ctx: Plugin.Context, options: RecallOptions
   }
 
   async function memoryCommand(sessionID: string, argument: string) {
+    if (/\bdistill\b/i.test(argument)) return distillCommand(ctx, sessionID);
     const state = stateFor(sessionID);
     await state.parentReady;
     refreshFlags(state, sessionID);

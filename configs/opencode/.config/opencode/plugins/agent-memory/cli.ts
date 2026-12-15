@@ -31,7 +31,8 @@ const HELP = `agent-memory CLI
   injections [--limit N] [--json]   recent recall runs and latency stats
   ops status [--json]   row counts, oldest and newest row and file size of ops.db (the run logs)
   ops prune [--days N]   delete run-log rows older than N days (default: AGENT_MEMORY_OPS_RETENTION_DAYS or 90; 0 keeps all)
-  distill [--session ID] [--all-pending] [--dry-run [--from-seq N] [--to-seq N]] [--force]   run the distiller (dry-run shows proposals and verdicts, writes nothing; the seq range picks the messages)
+  distill [--session ID] [--all-pending] [--dry-run [--from-seq N] [--to-seq N]] [--force]   run the distiller agent (dry-run reads for real and reports what it would change, writes nothing; the seq range picks the messages)
+  distill-trace --session ID [--limit N] [--json]   the steps, actions and outcomes of the last distiller runs of a session
   episodes [--session ID] [--limit N] [--json]
   facts-log [--limit N] [--json]   recent automatic and manual fact writes
   reindex
@@ -129,6 +130,7 @@ async function main() {
     }
     case "ops": return runOps(path, rest[0], num(values.days), values.json ?? false);
     case "distill": return runDistill(path, values);
+    case "distill-trace": return runDistillTrace(path, values.session?.[0], num(values.limit) ?? 1, values.json ?? false);
     case "episodes": {
       const episodes = listEpisodes(readDb(path), { sessionId: values.session?.[0], limit: num(values.limit) });
       out(episodes, () => episodes.map((e) => `#${e.id} ${iso(e.createdAt)} ${e.sessionId} "${e.sessionTitle ?? ""}" seq ${e.fromSeq}-${e.toSeq}\n  ${e.title}\n  ${e.summary}\n  keywords: ${e.keywords}\n  messages: ${e.messageIds.join(", ")}`).join("\n\n"));
@@ -136,7 +138,7 @@ async function main() {
     }
     case "facts-log": {
       const lines = readFactsLog(num(values.limit) ?? 20);
-      out(lines, () => lines.map((e) => `${e.ts} ${e.actor} ${e.kind} ${e.mode} ${e.path} session=${e.sessionId ?? "-"}\n  + ${String(e.after).replace(/\s+/g, " ").slice(0, 200)}`).join("\n"));
+      out(lines, () => lines.map((e) => `${e.ts} ${e.actor} ${e.kind} ${e.mode}${e.paragraph ? ` ¶${e.paragraph}` : ""} ${e.path} session=${e.sessionId ?? "-"}${e.reason ? ` reason: ${e.reason}` : ""}\n${e.before ? `  - ${String(e.before).replace(/\s+/g, " ").slice(0, 200)}\n` : ""}  + ${String(e.after).replace(/\s+/g, " ").slice(0, 200)}`).join("\n"));
       return;
     }
     case "doctor": return doctor(path, values.json ?? false);
@@ -192,17 +194,36 @@ async function runDistill(path: string, values: { session?: string[]; "all-pendi
     results[id] = result;
     if (values.json) continue;
     console.log(`${id}: ${result.status}${result.reason ? ` (${result.reason})` : ""} chunks=${result.chunks.length} episodes=${result.episodes} ` +
-      `facts written=${result.factsWritten} rejected=${result.factsRejected} in ${((performance.now() - started) / 1000).toFixed(1)} s`);
-    if (!values["dry-run"]) continue;
+      `facts written=${result.factsWritten} replaced=${result.factsReplaced} removed=${result.factsRemoved} rejected=${result.factsRejected} in ${((performance.now() - started) / 1000).toFixed(1)} s`);
     for (const chunk of result.chunks) {
-      console.log(`  chunk seq ${chunk.fromSeq}-${chunk.toSeq}, haiku ${chunk.haikuMs} ms`);
+      console.log(`  chunk seq ${chunk.fromSeq}-${chunk.toSeq}: ${chunk.steps} steps, ${chunk.modelCalls} model calls, ${chunk.modelMs} ms, ${chunk.promptChars} prompt chars`);
+      if (!values["dry-run"]) continue;
       for (const e of chunk.episodes) console.log(`  episode: ${e.title}\n    ${e.summary}\n    keywords: ${e.keywords.join(", ")}  messages: ${e.messageIds.join(", ")}`);
-      for (const f of chunk.facts) console.log(`  fact ${f.kind} ${f.path}: ${f.verdict}${f.reason ? ` (${f.reason})` : ""}`);
-      if (chunk.raw) console.log(`  raw reply:\n${chunk.raw}`);
+      for (const f of chunk.facts) console.log(`  fact ${f.kind} ${f.path}${f.paragraph ? ` ¶${f.paragraph}` : ""}: ${f.verdict}${f.reason ? ` (${f.reason})` : ""}`);
+      console.log(`  trace: ${chunk.trace}`);
     }
   }
   if (values.json) console.log(JSON.stringify(results, null, 2));
   closeOps();
+}
+
+function runDistillTrace(path: string, sessionId: string | undefined, limit: number, json: boolean) {
+  if (!sessionId) return fail("choose --session ID");
+  const ops = opsReader(opsPathFor(path));
+  if (!ops) return fail(`ops database not found or unreadable: ${opsPathFor(path)}`);
+  const rows = ops.query("SELECT * FROM distill_log WHERE session_id = ? ORDER BY id DESC LIMIT ?").all(sessionId, limit) as any[];
+  ops.close();
+  if (!rows.length) return fail(`no distiller runs logged for ${sessionId}`);
+  if (json) return console.log(JSON.stringify(rows.map((row) => ({ ...row, trace: row.trace_json ? JSON.parse(row.trace_json) : null })), null, 2));
+  for (const row of rows) {
+    console.log(`run #${row.id} ${iso(row.started_at)} seq ${row.from_seq}-${row.to_seq}: ${row.steps ?? "?"} steps, ${row.model_calls ?? "?"} model calls, ${row.ms ?? "?"} ms, ` +
+      `episodes ${row.episodes_n}, facts written ${row.facts_written_n} replaced ${row.replaced_n ?? 0} removed ${row.removed_n ?? 0} rejected ${row.facts_rejected_n}${row.error ? `, error: ${row.error}` : ""}`);
+    for (const step of row.trace_json ? JSON.parse(row.trace_json) : []) {
+      if (step.truncated) { console.log("  … trace truncated"); continue; }
+      console.log(`  step ${step.s}`);
+      for (const a of step.a) console.log(`    ${a.t}${a.p ? ` ${a.p}` : ""}${a.n ? ` ¶${a.n}` : ""}${a.q ? ` "${a.q}"` : ""}: ${a.o}${a.x ? `\n      ${a.x}` : ""}`);
+    }
+  }
 }
 
 function readFactsLog(limit: number): any[] {
