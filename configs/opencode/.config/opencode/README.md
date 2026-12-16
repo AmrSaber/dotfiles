@@ -19,7 +19,7 @@ agent-memory stores every user and assistant message in one SQLite database and 
 | File | Responsibility |
 | --- | --- |
 | `plugins/agent-memory.ts` | Flat entry that OpenCode discovers. Calls `registerAgentMemory`. |
-| `plugins/agent-memory/index.ts` | Register capture, recall and tools; return one cleanup. |
+| `plugins/agent-memory/index.ts` | Open `ops.db`, register capture, recall and tools; return one cleanup. |
 | `plugins/agent-memory/capture.ts` | Subscribe to turn-end events and the compaction hook; build the snapshot; per-session lock and dirty marker; store it in `memory.db` in one transaction with a short lock wait and bounded retries; `captureNow` for the distiller. |
 | `plugins/agent-memory/db.ts` | Open the database, run migrations, upsert messages, reindex; `withDb` and the busy-retry write. |
 | `plugins/agent-memory/sqlite.ts` | `hasTable` and `schemaVersion`, shared by both databases. |
@@ -102,7 +102,7 @@ Tables: `distill_state` (watermark, dirty flag, status, attempts, next try) and 
 | Path | Content |
 | --- | --- |
 | `~/.agent-memory/memory.db` | SQLite database with all state: messages, sessions, episodes, the distiller watermark, opt-out flags and the recall ledger. Journal mode WAL (see "Two databases"), so `memory.db-wal` and `memory.db-shm` appear beside it while a connection is open. Back it up with `cli.ts backup`, which uses `VACUUM INTO` for a consistent snapshot. |
-| `~/.agent-memory/ops.db` | SQLite database (WAL mode) with one table, `log`: every log row of the plugin. Rotates by age (180 days). The S3 backup (`backup-agents-memory`) snapshots it with `memory.db`. |
+| `~/.agent-memory/ops.db` | SQLite database (WAL mode) with one table, `log`: every log row of the plugin. The plugin opens and migrates it at start. Rotates by age (180 days). The S3 backup (`backup-agents-memory`) snapshots it with `memory.db`. |
 | `~/.agent-memory/db-errors.log` | Plain-text fallback, used only when a log row cannot be written to `ops.db` (locked too long, corrupt, missing). Append-only; it trims itself at 1 MB. `cli.ts doctor` fails while it holds a line from the last 7 days. |
 | `~/.agent-memory/locks/` | Per-session capture locks and dirty markers, and the other `flock` files. |
 

@@ -5,13 +5,15 @@ import { registerDistill } from "./distill-triggers";
 import { factsDirectory, listFacts } from "./facts";
 import { agentInstructions, renderCatalogue } from "./facts-rules";
 import { logLine } from "./log";
-import { closeOps } from "./ops-db";
+import { closeOps, opsHandle } from "./ops-db";
 import { registerRecall } from "./recall";
 import { registerTools } from "./tools";
 
 export async function registerAgentMemory(ctx: Plugin.Context): Promise<() => Promise<void>> {
   const cleanups: Array<() => Promise<void>> = [];
   try {
+    // Open (and migrate) ops.db now, so `doctor` finds the log table right after a restart, not after the first log write.
+    opsHandle();
     cleanups.push(async () => closeOps());
     cleanups.push(await registerCapture(ctx));
     cleanups.push(await registerRecall(ctx));
