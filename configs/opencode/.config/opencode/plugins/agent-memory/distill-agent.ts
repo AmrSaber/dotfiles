@@ -1,15 +1,16 @@
 import type { Database } from "bun:sqlite";
-import { clip, OBSERVATION_CHARS, runAction, type FactVerdict, type RunState } from "./distill-actions";
+import { OBSERVATION_CHARS, runAction, type FactVerdict, type RunState } from "./distill-actions";
 import { buildDistillPrompt, buildRepairPrompt } from "./distill-prompt";
 import type { SourceScope } from "./distill-validate";
 import type { EpisodeInput } from "./episodes";
+import { clip, parseLooseJson } from "./text";
 
-export const MAX_STEPS = 8;
-export const MAX_ACTIONS_PER_STEP = 6;
+const MAX_STEPS = 8;
+const MAX_ACTIONS_PER_STEP = 6;
 export const PROMPT_BUDGET_CHARS = 60_000;
-export const TRACE_CHARS = 20_000;
-export const CALL_TIMEOUT_MS = 60_000;
-export const RUN_TIMEOUT_MS = 180_000;
+const TRACE_CHARS = 20_000;
+const CALL_TIMEOUT_MS = 60_000;
+const RUN_TIMEOUT_MS = 180_000;
 const MAX_EPISODES = 4;
 const MAX_REPAIRS = 2;
 const ACTION_ECHO_CHARS = 700;
@@ -44,7 +45,6 @@ export interface AgentResult {
   actions: Record<string, number>;
   // Compact JSON of every step: the actions and their outcomes.
   trace: string;
-  note: string;
 }
 
 interface Step {
@@ -122,7 +122,7 @@ export async function runAgent(input: AgentInput): Promise<AgentResult> {
     const note = typeof finish.note === "string" ? clip(finish.note, 300) : "";
     entry.a.push({ t: "finish", o: `ok: ${episodes.length} episodes`, ...(note ? { x: clip(note, 160) } : {}) });
     return {
-      episodes, verdicts: state.verdicts, steps: steps.length, modelCalls, modelMs, promptChars, actions: counts, trace: serializeTrace(trace), note,
+      episodes, verdicts: state.verdicts, steps: steps.length, modelCalls, modelMs, promptChars, actions: counts, trace: serializeTrace(trace),
     };
   }
   throw new Error(`distiller did not finish within ${MAX_STEPS} steps`);
@@ -159,32 +159,17 @@ function renderLog(steps: Step[]): string {
 
 type Parsed = { ok: true; actions: any[] } | { ok: false; error: string };
 
-// Models wrap the JSON in fences or prose, and sometimes drop the quotes around keys.
 export function parseActions(text: string): Parsed {
-  const start = text.indexOf("{");
-  const end = text.lastIndexOf("}");
-  if (start < 0 || end <= start) return { ok: false, error: "no JSON object found" };
   let value: any;
   try {
-    value = parseLoose(text.slice(start, end + 1));
+    value = parseLooseJson(text);
   } catch (error) {
     return { ok: false, error: `invalid JSON (${String((error as Error).message).slice(0, 120)})` };
   }
+  if (value === undefined) return { ok: false, error: "no JSON object found" };
   if (value && typeof value === "object" && typeof value.type === "string") value = { actions: [value] };
   if (!value || !Array.isArray(value.actions) || !value.actions.length) return { ok: false, error: 'the object needs a non-empty "actions" list' };
   return { ok: true, actions: value.actions };
-}
-
-function parseLoose(text: string): any {
-  try {
-    return JSON.parse(text);
-  } catch (first) {
-    try {
-      return JSON.parse(text.replace(/([{,]\s*)([A-Za-z_][A-Za-z0-9_]*)\s*:/g, '$1"$2":'));
-    } catch {
-      throw first;
-    }
-  }
 }
 
 // ---- episodes -----------------------------------------------------------------------------------------

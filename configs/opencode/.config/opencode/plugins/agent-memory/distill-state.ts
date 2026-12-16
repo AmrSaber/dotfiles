@@ -1,6 +1,9 @@
 import type { Database } from "bun:sqlite";
-import { appendLog } from "./log";
-import { distillText } from "./log-text";
+import { isOff, positiveNumber } from "./env";
+import { appendLog, queryLogs } from "./log";
+import { CLI_PATH } from "./paths";
+import { hasTable } from "./sqlite";
+import { DAY_MS } from "./time";
 
 export type DistillStatus = "ok" | "retry" | "failed" | "skipped";
 
@@ -16,12 +19,8 @@ export interface DistillState {
 
 // Delay before retry 1 to 5; the failure after the fifth retry parks the session as `failed`.
 export const BACKOFF_MS = [30_000, 120_000, 600_000, 3_600_000, 21_600_000];
-export const DAY_MS = 86_400_000;
 
-export function maxAgeDays(): number {
-  const value = Number(process.env.AGENT_MEMORY_DISTILL_MAX_AGE_DAYS);
-  return Number.isFinite(value) && value > 0 ? value : 30;
-}
+const maxAgeDays = () => positiveNumber("AGENT_MEMORY_DISTILL_MAX_AGE_DAYS", 30);
 
 export function ensureState(db: Database, sessionId: string): DistillState {
   db.query("INSERT OR IGNORE INTO distill_state(session_id, last_seq, updated_at) VALUES (?, 0, ?)").run(sessionId, Date.now());
@@ -98,21 +97,9 @@ export function pendingSessions(db: Database, now: number, options: { all?: bool
   return rows.map((row) => ({ sessionId: row.session_id, pending: row.pending, oldestTs: row.oldest_ts }));
 }
 
-export const DEFAULT_IDLE_MIN = 30;
-export const DEFAULT_TURNS = 5;
+export const idleLimitMs = () => positiveNumber("AGENT_MEMORY_DISTILL_IDLE_MIN", 30) * 60_000;
 
-function positive(value: string | undefined, fallback: number): number {
-  const number = Number(value);
-  return Number.isFinite(number) && number > 0 ? number : fallback;
-}
-
-export function idleLimitMs(): number {
-  return positive(process.env.AGENT_MEMORY_DISTILL_IDLE_MIN, DEFAULT_IDLE_MIN) * 60_000;
-}
-
-export function turnLimit(): number {
-  return Math.floor(positive(process.env.AGENT_MEMORY_DISTILL_TURNS, DEFAULT_TURNS));
-}
+export const turnLimit = () => Math.floor(positiveNumber("AGENT_MEMORY_DISTILL_TURNS", 5));
 
 // User messages after the watermark, which count the turns that survive a restart.
 export function pendingTurns(db: Database, sessionId: string): number {
@@ -172,6 +159,12 @@ export function insertLog(row: DistillLogInput) {
   });
 }
 
+function distillText(run: DistillLogInput): string {
+  const range = `messages ${run.fromSeq ?? "?"}-${run.toSeq ?? "?"}`;
+  if (run.error) return `distill of ${range} failed: ${run.error.slice(0, 300)}`;
+  return `distill of ${range}: ${run.episodes} episode(s), ${run.factsWritten} fact(s) written, ${run.factsRejected} rejected`;
+}
+
 // The trace is a JSON string; keep it as JSON in the row, and as text when it is not.
 function parseTrace(trace: string): unknown {
   try {
@@ -215,8 +208,8 @@ export function distillSummary(db: Database, ops: Database | undefined, now = Da
     factsReplacedWeek: week.replaced ?? 0,
     factsRemovedWeek: week.removed ?? 0,
     factsRejectedWeek: week.rejected ?? 0,
-    lastErrors: ((logged?.query("SELECT ts, session_id, json_extract(data, '$.error') AS error FROM log WHERE kind = 'distill' AND level = 'error' ORDER BY ts DESC, id DESC LIMIT 3").all() ?? []) as any[])
-      .map((row) => ({ at: row.ts, sessionId: row.session_id, error: row.error })),
+    lastErrors: (logged ? queryLogs(logged, { kind: "distill", level: "error", limit: 3 }) : [])
+      .map((row) => ({ at: row.ts, sessionId: row.sessionId!, error: row.data?.error })),
   };
 }
 
@@ -233,19 +226,19 @@ export function distillStatusLines(db: Database, ops: Database | undefined, now 
 }
 
 export function distillEnabled(): boolean {
-  return !["false", "0", "no"].includes(process.env.AGENT_MEMORY_DISTILL?.trim().toLowerCase() ?? "");
+  return !isOff("AGENT_MEMORY_DISTILL");
 }
 
 // One-time warning for the next model call, shared with the recall context hook. The text names where to look.
 let pendingWarning: string | undefined;
 let warned = false;
 
-export function stageDistillWarning(sessionId: string, error: string, cliPath: string) {
+export function stageDistillWarning(sessionId: string, error: string) {
   if (warned) return;
   warned = true;
   pendingWarning =
     `<memory-warning>Automatic memory distillation keeps failing (session ${sessionId}: ${error.slice(0, 120)}). ` +
-    `Tell the user once, briefly. Details: run \`bun ${cliPath} logs --level error\` or \`bun ${cliPath} doctor\`.</memory-warning>`;
+    `Tell the user once, briefly. Details: run \`bun ${CLI_PATH} logs --level error\` or \`bun ${CLI_PATH} doctor\`.</memory-warning>`;
 }
 
 export function takeDistillWarning(): string | undefined {
@@ -257,8 +250,4 @@ export function takeDistillWarning(): string | undefined {
 export function resetDistillWarning() {
   pendingWarning = undefined;
   warned = false;
-}
-
-function hasTable(db: Database, name: string): boolean {
-  return !!db.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(name);
 }

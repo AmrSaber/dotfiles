@@ -1,8 +1,9 @@
 import { expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
-import { existsSync, readFileSync } from "node:fs";
+import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import { getMeta, openDb, reindex, schemaVersion, SCHEMA_VERSION, upsertMessages } from "../plugins/agent-memory/db";
+import { getMeta, openDb, reindex, SCHEMA_VERSION, upsertMessages } from "../plugins/agent-memory/db";
+import { schemaVersion } from "../plugins/agent-memory/sqlite";
 import { expandIdentifiers, redact, summarizeInput } from "../plugins/agent-memory/text";
 import { diagLines, useScratchDir } from "./agent-memory-helpers";
 
@@ -11,7 +12,8 @@ const scratch = useScratchDir();
 test("opening creates the current schema with the required pragmas and is repeatable", () => {
   const db = openDb();
   expect(schemaVersion(db)).toBe(SCHEMA_VERSION);
-  expect((db.query("PRAGMA journal_mode").get() as any).journal_mode).toBe("truncate");
+  expect((db.query("PRAGMA journal_mode").get() as any).journal_mode).toBe("wal");
+  expect((db.query("PRAGMA synchronous").get() as any).synchronous).toBe(1);
   expect((db.query("PRAGMA busy_timeout").get() as any).timeout).toBe(5000);
   expect((db.query("PRAGMA foreign_keys").get() as any).foreign_keys).toBe(1);
   const names = (db.query("SELECT name FROM sqlite_master").all() as any[]).map((r) => r.name);
@@ -132,50 +134,54 @@ test("reindex rebuilds fts_text and the FTS index", () => {
 });
 
 const mode = (db: Database) => (db.query("PRAGMA journal_mode").get() as any).journal_mode;
-const walDatabase = (path: string) => {
+const rollbackDatabase = (path: string) => {
   const db = new Database(path, { create: true });
-  db.run("PRAGMA journal_mode = WAL");
+  db.run("PRAGMA journal_mode = TRUNCATE");
   db.run("CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL); INSERT INTO meta VALUES ('keep', 'me')");
   return db;
 };
+const header = (path: string) => new Uint8Array(readFileSync(path).subarray(18, 20));
 
-test("a database left in WAL mode switches to TRUNCATE on open, keeps its data and leaves no -wal or -shm file", () => {
+test("a database in rollback mode converts to WAL on open and keeps its data", () => {
   const path = join(scratch.dir(), "memory.db");
-  walDatabase(path).close();
-  expect(new Uint8Array(readFileSync(path).subarray(18, 20))).toEqual(new Uint8Array([2, 2]));
+  rollbackDatabase(path).close();
+  expect(header(path)).toEqual(new Uint8Array([1, 1]));
   const db = openDb(path);
-  expect(mode(db)).toBe("truncate");
+  expect(mode(db)).toBe("wal");
   expect(getMeta(db, "keep")).toBe("me");
-  expect(existsSync(`${path}-wal`)).toBe(false);
-  expect(existsSync(`${path}-shm`)).toBe(false);
   db.close();
-  expect(new Uint8Array(readFileSync(path).subarray(18, 20))).toEqual(new Uint8Array([1, 1]));
+  expect(header(path)).toEqual(new Uint8Array([2, 2]));
 });
 
-test("another connection that holds a WAL database keeps openDb from switching, without failing it, and a later open switches", () => {
+test("a connection that holds a rollback database keeps openDb from converting, without failing it, and a later open converts", () => {
   const path = join(scratch.dir(), "memory.db");
-  const other = walDatabase(path);
+  openDb(path).close();
+  const other = new Database(path);
+  other.run("PRAGMA journal_mode = TRUNCATE");
+  other.run("INSERT INTO meta VALUES ('keep', 'me')");
+  other.run("BEGIN");
   other.query("SELECT * FROM meta").all();
   const started = Date.now();
   const db = openDb(path);
   expect(Date.now() - started).toBeLessThan(2000);
-  expect(mode(db)).toBe("wal");
+  expect(mode(db)).toBe("delete");
+  expect((db.query("PRAGMA synchronous").get() as any).synchronous).toBe(2);
   expect(getMeta(db, "keep")).toBe("me");
-  expect(diagLines().filter((line) => line.includes("stays in WAL mode"))).toHaveLength(1);
+  expect(diagLines().filter((line) => line.includes("stays in its old journal mode"))).toHaveLength(1);
   db.close();
   openDb(path).close();
-  expect(diagLines().filter((line) => line.includes("stays in WAL mode"))).toHaveLength(1);
+  expect(diagLines().filter((line) => line.includes("stays in its old journal mode"))).toHaveLength(1);
   other.close();
-  const switched = openDb(path);
-  expect(mode(switched)).toBe("truncate");
-  switched.close();
+  const converted = openDb(path);
+  expect(mode(converted)).toBe("wal");
+  converted.close();
 });
 
-test("a second connection to a TRUNCATE database reads while the first one is idle and waits for a write lock", () => {
+test("a reader is not blocked by an open write transaction, but a second writer waits", () => {
   const first = openDb();
   const second = openDb(undefined, { busyTimeoutMs: 100 });
-  expect(second.query("SELECT COUNT(*) AS n FROM sessions").get()).toEqual({ n: 0 });
   first.run("BEGIN IMMEDIATE");
+  expect(second.query("SELECT COUNT(*) AS n FROM sessions").get()).toEqual({ n: 0 });
   expect(() => second.run("BEGIN IMMEDIATE")).toThrow(/locked/);
   first.run("COMMIT");
   second.run("BEGIN IMMEDIATE");

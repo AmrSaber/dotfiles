@@ -19,25 +19,24 @@ agent-memory stores every user and assistant message in one SQLite database and 
 | File | Responsibility |
 | --- | --- |
 | `plugins/agent-memory.ts` | Flat entry that OpenCode discovers. Calls `registerAgentMemory`. |
-| `plugins/agent-memory/index.ts` | Register capture, recall and tools; return one cleanup. |
-| `plugins/agent-memory/capture.ts` | Subscribe to turn-end events and the compaction hook; build the snapshot; per-session lock and dirty marker; `captureNow` for the distiller. |
-| `plugins/agent-memory/store.ts` | Upsert a snapshot into `memory.db` in one transaction with a short lock wait and bounded retries. |
-| `plugins/agent-memory/legacy-spool.ts` | Transition code: store and remove the spool directory of earlier versions at plugin start. Delete in a later release. |
-| `plugins/agent-memory/db.ts` | Open the database, run migrations, upsert messages, reindex. |
-| `plugins/agent-memory/text.ts` | Redact secrets, expand identifiers, summarize tool input. |
+| `plugins/agent-memory/index.ts` | Open `ops.db`, register capture, recall and tools; return one cleanup. |
+| `plugins/agent-memory/capture.ts` | Subscribe to turn-end events and the compaction hook; build the snapshot; per-session lock and dirty marker; store it in `memory.db` in one transaction with a short lock wait and bounded retries; `captureNow` for the distiller. |
+| `plugins/agent-memory/db.ts` | Open the database, run migrations, upsert messages, reindex; `withDb` and the busy-retry write. |
+| `plugins/agent-memory/sqlite.ts` | `hasTable` and `schemaVersion`, shared by both databases. |
+| `plugins/agent-memory/env.ts` | On/off and positive-number environment settings. |
+| `plugins/agent-memory/time.ts` | `DAY_MS` and the two date formats. |
+| `plugins/agent-memory/text.ts` | Redact secrets, expand identifiers, summarize tool input, clip text, parse the lenient JSON of model replies. |
 | `plugins/agent-memory/search.ts` | Search, context, get, list sessions, status. |
 | `plugins/agent-memory/tools.ts` | Register the `memory_*` tools. |
 | `plugins/agent-memory/recall.ts` | Recall worker: `prompt`, `context` and `compaction` hooks, delivery timing, `/memory` command, latency and failure warnings. |
 | `plugins/agent-memory/gate.ts` | Cheap checks that skip recall, and keyword extraction for the distiller's search. |
 | `plugins/agent-memory/haiku.ts` | Build the recall prompt, parse the JSON reply, call `generate.text`. |
 | `plugins/agent-memory/cutoffs.ts` | `RECALL_CUTOFFS` and `selectInjection`: the ledger filter and the per-kind cutoffs. |
-| `plugins/agent-memory/injection.ts` | Injection rendering and ids, the recall log row, latency stats. |
+| `plugins/agent-memory/injection.ts` | Injection rendering and ids, the recall log row and its text, latency stats. |
 | `plugins/agent-memory/ledger.ts` | The recall ledger in `memory.db`: entries, epoch, record, reset, prune. |
 | `plugins/agent-memory/ops-db.ts` | Open `ops.db` and create the `log` table, the shared never-throwing handle with corruption recovery, `ops status`, the retention setting. |
 | `plugins/agent-memory/log.ts` | `appendLog` (the one write path, rotates by age), `logLine`, `queryLogs`, `lastError`. |
-| `plugins/agent-memory/log-text.ts` | The searchable text of each kind of log row. |
 | `plugins/agent-memory/db-errors.ts` | `db-errors.log`: the plain-text fallback for log rows that cannot be written. |
-| `plugins/agent-memory/legacy-logs.ts` | Transition code: import the old log tables and files into the `log` table once. Delete in a later release. |
 | `plugins/agent-memory/model.ts` | Resolve `OC_FAST_MODEL`. |
 | `plugins/agent-memory/flags.ts` | Per-session opt-out flags in the database. |
 | `plugins/agent-memory/events.ts` | Resubscribing event stream shared by capture and recall. |
@@ -57,7 +56,7 @@ agent-memory stores every user and assistant message in one SQLite database and 
 | `plugins/agent-memory/episodes.ts` | Insert, search and list episodes. |
 | `plugins/agent-memory/lock.ts` | Non-blocking and timeout `flock` helpers. |
 | `plugins/agent-memory/cli.ts` | Command-line access to all of the above. |
-| `plugins/agent-memory/paths.ts` | Data locations. |
+| `plugins/agent-memory/paths.ts` | Data locations, lock file paths and the CLI path. |
 
 The plugin has no package dependencies. It uses `bun:sqlite`, Node built-ins, and Bun APIs.
 
@@ -68,7 +67,7 @@ Facts are Markdown files and are searched directly, with no database index. Each
 - `facts_search` greps the files. `facts_write` is the only write path: it needs a front-matter `description`, rejects text without a `[source: …, YYYY-MM-DD]` reference with an exact fix message, writes atomically under a lock. A repeated identical write is a no-op. `baseMtime` rejects a write to a file that changed since you read it.
 - Every write adds an `audit` row to the log table in `ops.db` (time, session, actor, kind, path, mode, hashes, short before and after excerpts in `data`). Read it with `cli.ts facts-log` or `cli.ts logs --kind audit`, or use `git diff` in the facts repository. Audit rows rotate with the other logs, so the facts repository is the lasting record.
 - Automatic recall also searches the facts. A fact hit is a pointer (`<path> › <heading>` and a short snippet) that tells the agent which file to open.
-- Facts catalogue and instructions are injected by default. `AGENT_MEMORY_FACTS=off` (or `0`, `no`) stops it. This replaced the `organic-facts` plugin.
+- Facts catalogue and instructions are injected by default. `AGENT_MEMORY_FACTS=off` stops it. This replaced the `organic-facts` plugin.
 
 ### Distiller
 
@@ -102,8 +101,8 @@ Tables: `distill_state` (watermark, dirty flag, status, attempts, next try) and 
 
 | Path | Content |
 | --- | --- |
-| `~/.agent-memory/memory.db` | SQLite database with all state: messages, sessions, episodes, the distiller watermark, opt-out flags and the recall ledger. Journal mode TRUNCATE (see "Two databases"). A zero-byte `memory.db-journal` beside it is normal. Back it up with `cli.ts backup`, which uses `VACUUM INTO`. |
-| `~/.agent-memory/ops.db` | SQLite database (WAL mode) with one table, `log`: every log row of the plugin. Rotates by age (180 days). The S3 backup (`backup-agents-memory`) snapshots it with `memory.db`. |
+| `~/.agent-memory/memory.db` | SQLite database with all state: messages, sessions, episodes, the distiller watermark, opt-out flags and the recall ledger. Journal mode WAL (see "Two databases"), so `memory.db-wal` and `memory.db-shm` appear beside it while a connection is open. Back it up with `cli.ts backup`, which uses `VACUUM INTO` for a consistent snapshot. |
+| `~/.agent-memory/ops.db` | SQLite database (WAL mode) with one table, `log`: every log row of the plugin. The plugin opens and migrates it at start. Rotates by age (180 days). The S3 backup (`backup-agents-memory`) snapshots it with `memory.db`. |
 | `~/.agent-memory/db-errors.log` | Plain-text fallback, used only when a log row cannot be written to `ops.db` (locked too long, corrupt, missing). Append-only; it trims itself at 1 MB. `cli.ts doctor` fails while it holds a line from the last 7 days. |
 | `~/.agent-memory/locks/` | Per-session capture locks and dirty markers, and the other `flock` files. |
 
@@ -111,18 +110,19 @@ Nothing else is persisted outside these files and the Markdown facts.
 
 | Environment variable | Behavior |
 | --- | --- |
-| `AGENT_MEMORY_CAPTURE` | `false`, `0`, or `no` disables capture. Search tools stay available. |
+| `AGENT_MEMORY_CAPTURE` | `off`, `false`, `0` or `no` disables capture. The same four values turn off every on/off variable below. Search tools stay available. |
 | `AGENT_MEMORY_DIR` | Overrides `~/.agent-memory`. Tests and the CLI use it. |
-| `AGENT_MEMORY_FACTS` | `off`, `0` or `no` stops the facts catalogue and instructions from being injected. On by default. |
+| `AGENT_MEMORY_FACTS` | `off` stops the facts catalogue and instructions from being injected. On by default. |
 | `ORGANIC_FACTS_DIR` | Facts directory. Default `~/.agent-memory/facts`. |
-| `AGENT_MEMORY_RECALL` | `false`, `0`, or `no` turns automatic recall off for every session. Capture and tools stay on. |
+| `AGENT_MEMORY_RECALL` | Off turns automatic recall off for every session. Capture and tools stay on. |
 | `AGENT_MEMORY_LOG_RETENTION_DAYS` | Rotate log rows older than this many days away on every append. Default 180; `0` keeps everything. |
-| `AGENT_MEMORY_DISTILL` | `false`, `0`, or `no` turns the distiller off. |
-| `AGENT_MEMORY_DISTILL_CONTEXT` | `false`, `0`, or `no` removes the earlier-messages context from the distiller prompt. |
+| `AGENT_MEMORY_DISTILL` | Off turns the distiller off. |
+| `AGENT_MEMORY_DISTILL_CONTEXT` | Off removes the earlier-messages context from the distiller prompt. |
 | `AGENT_MEMORY_DISTILL_CONCURRENCY` | Distiller runs in flight per plugin instance. Default 2, at most 8. |
 | `AGENT_MEMORY_DISTILL_MAX_AGE_DAYS` | The sweep skips sessions whose last message is older. Default 30. |
 | `AGENT_MEMORY_DISTILL_TURNS` | Agent turns that start a distiller run. Default 5. |
 | `AGENT_MEMORY_DISTILL_IDLE_MIN` | Minutes without a turn end that start a distiller run. Default 30. |
+| `AGENT_MEMORY_SLOW_MS`, `AGENT_MEMORY_LIMIT_MS` | Recall run times (ms) above which the next model call gets a slowness warning. Defaults 5000 and 10000. |
 | `OC_FAST_MODEL` | Model for the recall worker and the distiller, as `providerID/modelID` or a bare model ID (provider `amazon-bedrock`). Default `amazon-bedrock/global.anthropic.claude-haiku-5-5`. |
 
 ### How capture works
@@ -132,7 +132,6 @@ Nothing else is persisted outside these files and the Markdown facts.
 3. The plugin takes a non-blocking per-session `flock` (`locks/capture-<session>.lock`). Every plugin instance (one per location) receives the same event, so only one builds the snapshot. An instance that loses the lock writes a dirty marker (`locks/capture-<session>.dirty`) and tries once more. The winner checks the marker after it releases the lock and captures again if it is set, so an event that arrives while the winner is reading is never lost.
 4. The snapshot is upserted into `memory.db` in one transaction (`BEGIN IMMEDIATE`), in the plugin's own process. There is no queue file and no helper process.
 5. The write runs inside the shared OpenCode server, so it waits at most 250 ms for a locked database. On `SQLITE_BUSY` it retries twice, 500 ms apart, without blocking the event loop while it waits, then logs one error and gives up. Nothing is lost for good: every snapshot holds the whole session and the upsert is idempotent, so the next capture stores what the failed one missed.
-6. At plugin start, snapshot files that an earlier version left in `spool/` are stored once, then `spool/` and `worker.lock` are removed. A corrupt file is logged and removed.
 
 Message IDs are unique. `seq` is assigned once per session and never changes. A repeated capture updates text that grew (for example a partial assistant message) and adds new messages. Capture failures are logged and never reach the session.
 
@@ -159,20 +158,21 @@ The recall worker runs inside the OpenCode server and never blocks a turn. It ad
 1. The `prompt` hook starts a background run and returns at once. A turn end starts no run of its own. A newer run for the same session aborts the older one, and a result for a superseded message is dropped.
 2. A cheap gate skips the run (no model call) for empty or very short text, plain acknowledgements (list in `gate.ts`), `[slack-bridge`, `[slack-recover` and `<recalled-memory` messages, and subagent prompts that start with "You are a subagent".
 3. The worker asks the fast model what ADDITIONAL information the agent needs, given the recent conversation and the ledger (what the session already holds: id, date, kind, title, short snippet). The reply is JSON: `skip` and up to 6 `fts` terms for what is still missing.
-4. The code fetches up to 25 candidates per kind: messages from other sessions (OR mode, 2 per session, only older than now), episodes, and facts. It drops what the ledger holds (same id, or near-identical text) and applies the cutoffs below. Each kind is judged on its own, so an injection might hold only facts, or facts and episodes. If nothing passes, nothing is injected.
+4. The code fetches up to 25 candidates per kind: episodes of other sessions and facts. Raw messages are not injected: episodes carry the ids of their source messages, and the agent fetches exact details with `memory_search`, `memory_context` and `memory_get`. It drops what the ledger holds (same item id) and applies the cutoffs below. Similar or overlapping episodes and facts are not merged. Each kind is judged on its own, so an injection might hold only facts or only episodes. If nothing passes, nothing is injected.
 5. The survivors go into one `<recalled-memory>` message. There is no total size budget.
 
 **Cutoffs** (`RECALL_CUTOFFS` in `cutoffs.ts`). bm25 is negative and lower is better, so a cutoff is a per-term limit times the number of query terms.
 
 | Kind | Rule | Rendered as |
 | --- | --- | --- |
-| Facts | At least 2 distinct query terms in the chunk, at most 4, one per file and heading. | Pointer: absolute path, `›`, heading, 160-character snippet, under "Relevant facts (read the file for details)". |
-| Episodes | Unboosted bm25 at most `-0.6` per term (about -3.5 for 6 terms), at most 5. | Date, title, session, source `messageIds`, 280-character summary. |
-| Messages | bm25 at most `-1.8` per term (about -11 for 6 terms) and among the best 3 new messages. | Date, role, session title, `messageId`, `sessionId`, 280-character snippet. |
+| Facts | At least 2 distinct query terms in the chunk. One pointer per file: the best-scoring paragraph of a file stands for it, and the cap of 4 applies to files. | Pointer: absolute path, `›`, heading of that paragraph, 160-character snippet, under "Relevant facts (read the file for details)". |
+| Episodes | Unboosted bm25 at most `-0.65` per term (about -3.9 for 6 terms), at most 5. | Date, title, session, source `messageIds`, 280-character summary. |
 
-The numbers come from 136 real prompts judged by one model, with noise of about ±0.3 on the episode cutoff and ±1 to 2.6 on the message cutoff (reports in `notes/agent-memory-calibration/`). With the calibrated cutoffs about 1.4 messages, 2.8 episodes and 0.5 facts passed per prompt in that sample. Recalibrate after the query prompt or the episode index changes. In a replay on the real index most prompts reached the caps (4 facts, 5 episodes, 3 messages), about 4,000 characters per injection.
+The numbers come from 136 real prompts judged by one model, with noise of about ±0.3 on the episode cutoff (reports in `notes/agent-memory-calibration/`). The episode objective is flat around 0.6 per term and the recall-weighted score prefers a slightly tighter cutoff, so the cutoff is 0.65. With the calibrated cutoffs about 2.8 episodes and 0.5 facts passed per prompt in that sample (the calibration also had a message cutoff, which is gone with the messages). Recalibrate after the query prompt or the episode index changes. In a replay on the real index most prompts reached the caps (4 facts, 5 episodes).
 
-**The ledger.** What a session already holds from recall, in the `ledger` table of `memory.db` so a restart keeps it: `session_id`, `epoch`, `item_id`, `kind` (`fact`, `episode` or `message`), `date`, `title`, `snippet` and `injected_at`, with the primary key `(session_id, item_id, epoch)`. Its leading column serves the lookup by session. Rows are written after the synthetic message posts, so a failed post leaves none. A per-session epoch (`ledger_epoch`) starts at 0. A compaction deletes the session's rows and adds 1 to the epoch: the history is summarised, so the findings might be sent again, and the new epoch gives them a new message id. At plugin start the ledger of sessions with no injection for 180 days is deleted. Facts are keyed by file and heading, not by chunk number.
+**The ledger.** What a session already holds from recall, in the `ledger` table of `memory.db` so a restart keeps it: `session_id`, `epoch`, `item_id`, `kind` (`fact` or `episode`; rows of kind `message` from earlier versions are deleted at plugin start), `date`, `title`, `snippet` and `injected_at`, with the primary key `(session_id, item_id, epoch)`. Its leading column serves the lookup by session. Rows are written after the synthetic message posts, so a failed post leaves none. A per-session epoch (`ledger_epoch`) starts at 0. At plugin start the ledger of sessions with no injection for 180 days is deleted. Items are keyed by a stable id: `episode:<n>` for an episode and `fact:<path>` for a fact, so a file counts once per epoch whatever paragraph matched.
+
+**Compaction.** A compaction summarises the history but keeps its tail. The `compaction` hook only marks the session (it runs before the history changes). The next recall run reads the history (`ctx.session.context`), collects the ids of the items in the recall messages that are still there, keeps exactly those ledger rows and deletes the rest, and adds 1 to the epoch, so the findings that come back get a new message id. Each item line of an injection ends with its ledger id (`[id: "episode:7"]`, `[id: "fact:Ring/a.md"]`, a JSON string), and a recall message that was summarised no longer parses, so its items count as gone and might be injected again. When the history cannot be read, the whole ledger is cleared.
 
 **Delivery.** The message is added with `ctx.session.synthetic` (`delivery: "steer"`, `resume: false`, a short `description` such as "Recall: 2 facts, 1 episode") and an `id` built from the session, the ledger epoch and the sorted hit ids, so a retry in the same epoch adds nothing. It never starts the agent. But an agent that is still running reads it with one more model call, which makes it answer a second time when the message lands during its last answer. So the message waits for a running tool call (a step follows anyway) or for the end of the turn, when it stays in the inbox until the next prompt. After 60 s without a signal it lands anyway. The synthetic message is not captured, not shown to the query step as conversation, and a message that starts with `<recalled-memory` never triggers recall.
 
@@ -182,7 +182,7 @@ The `context` hook also adds a static `## Agent memory` instruction section to t
 
 **Opt-out.** `/memory off`, `/memory on`, `/memory status`, or `/memory` alone to toggle. The flag lives in the `session_flags` table, so it survives restarts. Off stops recall; messages already in the history stay. Capture and the tools stay on. A subagent follows its parent's flag unless it has its own. The command answers through a synthetic message that starts no model turn.
 
-**Latency policy.** The run time (`duration_ms` in the log row) is the time from the trigger to the message being ready, without the time it waited for a safe moment. From 1,000 to 2,000 ms, the next model call gets a `<memory-warning>` telling the agent to mention the slowness once. Above 2,000 ms the warning is stronger. Each severity shows once per session. Three failures in a row (model error, unparseable reply, failed send) stage a one-time warning that points to `cli.ts logs --level error` and `cli.ts doctor`. The worker itself times out after 15 s.
+**Latency policy.** The run time (`duration_ms` in the log row) is the time from the trigger to the message being ready, without the time it waited for a safe moment. From 5,000 to 10,000 ms (`AGENT_MEMORY_SLOW_MS`, `AGENT_MEMORY_LIMIT_MS`), the next model call gets a `<memory-warning>` telling the agent to mention the slowness once. Above 10,000 ms the warning is stronger. Each severity shows once per session. Three failures in a row (model error, unparseable reply, failed send) stage a one-time warning that points to `cli.ts logs --level error` and `cli.ts doctor`. The worker itself times out after 15 s.
 
 **Recall log rows.** Every worker run adds one `recall` row (`ts` is the trigger time, `duration_ms` the run time, `ref` the prompt message id). Its `data` holds the trigger, `haikuMs`, `searchMs`, `landedAt`, `skippedReason` (`haiku_skip`, `no_hits`, `already_shown`, `below_cutoff`, `superseded`, and the gate reasons), `query` (terms, `fetched`, `fresh` after the ledger, `passed` per kind, `ledgerSize`, `deferredMs`, `delivery`), `hitIds`, `injectedChars`, `landedBeforeTurnEnd` and `error`. `memory_status` and `cli.ts injections` summarize them.
 
@@ -190,7 +190,7 @@ The `context` hook also adds a static `## Agent memory` instruction section to t
 
 `memory.db` holds everything that must persist as state: messages, sessions, episodes, the distiller watermark (`distill_state`), the opt-out flags (`session_flags`), the recall ledger (`ledger`, `ledger_epoch`) and `meta`. `ops.db` holds logs only. If `ops.db` is lost or set aside, nothing but history is gone.
 
-**Journal modes.** `memory.db` uses `journal_mode = TRUNCATE`: a single file, with a rollback journal that SQLite empties after each commit (so a zero-byte `memory.db-journal` stays). There are no `-wal` and `-shm` files to copy. Only WAL is stored in the file, so `openDb` sets TRUNCATE on every writable connection. Leaving WAL needs exclusive access: the first open waits up to 500 ms for other connections. If it still cannot switch, it logs one warning and keeps WAL, and the next open without other connections switches. `synchronous` stays at the default (FULL), because NORMAL is unsafe against power loss in rollback mode. The cost is that readers and writers in different processes block each other: a writer waits for readers to finish and a reader waits while a writer commits. In the shared server a wait blocks the event loop for at most the busy timeout (250 ms) per call. Capture and the ledger write retry a busy write twice, 500 ms apart, without blocking. A reader in another process that holds the file for several seconds makes those writes wait. A private-server test with a 4-second read lock showed one 250 ms stall per blocked call and a capture that healed on its retry. `ops.db` stays in WAL, so a log write never waits for a reader. `cli.ts doctor` reads the stored mode from the file header.
+**Journal modes.** Both databases run in WAL mode. `memory.db` also uses `synchronous = NORMAL`: a commit appends to the log without a disk sync, which took 0.13 ms for a one-message upsert on the real disk, against 6.3 ms in TRUNCATE mode with `synchronous = FULL`. Readers in other processes do not block a write and a write does not block them, so the shared server does not stall on a backup or CLI search. While a connection is open, the files `memory.db-wal` and `memory.db-shm` exist beside the database; copy the database with `cli.ts backup` (`VACUUM INTO`), not with a file copy. WAL is stored in the file, but converting a database from another mode needs exclusive access: `openDb` waits up to 500 ms for other connections, and if it still cannot convert, it keeps the current mode, logs one warning and tries again on the next open. `synchronous` stays at the default (FULL) in that case, because NORMAL is unsafe against power loss in rollback mode. Capture and the ledger write retry a busy write twice, 500 ms apart, without blocking. `cli.ts doctor` reads the stored mode from the file header and fails while it is not WAL.
 
 **The log table.** One table holds every kind of row.
 
@@ -208,7 +208,7 @@ The `context` hook also adds a static `## Agent memory` instruction section to t
 
 Indexes: `(ts)`, `(kind, ts)` and `(session_id, ts)`. Every writer calls `appendLog`. It inserts the row and deletes the rows older than the retention in one transaction, so there is no rotation timer and a failed insert deletes nothing. It never throws. When the table cannot be written (the lock lasts longer than the 250 ms busy timeout, the file is corrupt or missing), it appends one line to `db-errors.log`. A corrupt `ops.db` moves aside (`ops.db.corrupt-<time>`) and a new one starts; a deleted one is recreated. A measured append on a 100,000-row table takes about 0.09 ms (median).
 
-**Migration.** The first open of `ops.db` at schema v3 imports the old `injection_log` and `distill_log` tables, `facts-writes.log` and `agent-memory.log` (lines `[ISO] LEVEL message`) into the `log` table with their times, drops the tables and deletes the files. If the import fails, the old tables are dropped and the data is lost. `memory.db` schema v8 adds the ledger tables, drops any old log tables, and does not carry the old ledger over: a live session might see one findings message again.
+**Migration.** Opening `ops.db` at an older schema drops the old `injection_log` and `distill_log` tables and creates the `log` table. `memory.db` schema v8 adds the ledger tables, drops any old log tables, and does not carry the old ledger over: a live session might see one findings message again.
 
 ### CLI
 
@@ -240,7 +240,7 @@ bun plugins/agent-memory/cli.ts doctor
 
 ## Install and check
 
-Run the dotfiles stow task (`just stow opencode`) to expose the plugins. OpenCode watches plugin changes; `/reload` forces configuration reload if needed. No new package dependency is required beyond the existing OpenCode plugin SDK and MemPalace connection.
+Run the dotfiles stow task (`just stow opencode`) to expose the plugins. OpenCode watches plugin changes; `/reload` forces configuration reload if needed. The plugin needs no package beyond the OpenCode plugin SDK.
 
 OpenCode discovers the stowed `~/.config/opencode/plugins/agent-memory.ts` automatically. `agent-memory.ts` imports their sibling implementation modules; no explicit directory entry belongs in the config's `plugins` list. This avoids the directory-entrypoint containment check. Bun can still retain a symlinked module across reloads; verify the running behavior after code changes rather than assuming a reload replaced it.
 

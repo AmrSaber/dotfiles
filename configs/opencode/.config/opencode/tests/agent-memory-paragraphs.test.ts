@@ -1,13 +1,11 @@
 import { expect, test } from "bun:test";
 import { mkdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { factsDirectory } from "../plugins/agent-memory/facts";
 import { splitParagraphs } from "../plugins/agent-memory/facts-paragraphs";
 import { editParagraph } from "../plugins/agent-memory/facts-write";
-import { auditEntries, diagLines, logRowsOf, useScratchDir } from "./agent-memory-helpers";
+import { auditEntries, root, useScratchDir } from "./agent-memory-helpers";
 
 useScratchDir();
-const root = () => factsDirectory();
 
 const FILE = [
   "---", 'description: "understand the thing."', "---", "", "# Title", "", "Intro paragraph. [source: a, 2026-11-01]", "",

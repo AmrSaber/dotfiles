@@ -1,5 +1,6 @@
 import type { Plugin } from "@opencode/plugin";
 import { resolveFastModel, type ModelRef } from "./model";
+import { clip, parseLooseJson } from "./text";
 
 export interface RecallQuery {
   skip: boolean;
@@ -15,7 +16,7 @@ export interface HistoryMessage {
 export interface LedgerEntry {
   id: string;
   date: string;
-  kind: "fact" | "episode" | "message";
+  kind: "fact" | "episode";
   title: string;
   snippet: string;
 }
@@ -24,7 +25,7 @@ const INSTRUCTIONS =
   "You are a memory-recall worker for an AI coding agent. Findings from past sessions and from the facts notes can be added to the conversation. " +
   "Based on the current conversation and on what has already been fetched (listed below, if anything), decide what ADDITIONAL information we need to fetch, " +
   "and write search queries for a memory index. Ask only for what is still missing: never repeat a topic that the fetched items already cover. " +
-  'Reply ONLY strict JSON with double-quoted keys, no prose: {"skip":false,"fts":["up to 6 keywords or short exact phrases likely to appear verbatim in relevant past messages: ' +
+  'Reply ONLY strict JSON with double-quoted keys, no prose: {"skip":false,"fts":["up to 6 keywords or short exact phrases likely to appear verbatim in a relevant episode summary or fact note: ' +
   'project names, identifiers, filenames, rare terms, likely synonyms"]}. A phrase must match exactly, so prefer single words and use a phrase only for a distinctive one. ' +
   'Use "skip":true if the message is a plain acknowledgement or continuation, or if nothing more is needed.';
 
@@ -48,22 +49,9 @@ export function buildPrompt(history: HistoryMessage[], message: string, ledger: 
   ].filter(Boolean).join("\n\n");
 }
 
-// Models sometimes echo a schema written without quotes ({skip:true}); accept bare keys but nothing else loose.
-function parseLooseJson(text: string): any {
-  try {
-    return JSON.parse(text);
-  } catch {
-    return JSON.parse(text.replace(/([{,]\s*)([A-Za-z_][A-Za-z0-9_]*)\s*:/g, '$1"$2":'));
-  }
-}
-
-// Models wrap JSON in fences or prose, so parse the outermost braces.
 export function parseRecallJson(text: string): RecallQuery | undefined {
-  const start = text.indexOf("{");
-  const end = text.lastIndexOf("}");
-  if (start < 0 || end <= start) return undefined;
   try {
-    const value = parseLooseJson(text.slice(start, end + 1));
+    const value = parseLooseJson(text);
     if (!value || typeof value !== "object") return undefined;
     const fts = (Array.isArray(value.fts) ? value.fts : [])
       .filter((term: unknown): term is string => typeof term === "string")
@@ -99,11 +87,6 @@ async function generateWithSettle(ctx: Plugin.Context, model: ModelRef, prompt: 
     }
     throw error;
   }
-}
-
-function clip(text: string, max: number): string {
-  const flat = text.replace(/\s+/g, " ").trim();
-  return flat.length > max ? `${flat.slice(0, max)}…` : flat;
 }
 
 // For the CLI, which has no plugin context: the same endpoint through the `opencode api` command.

@@ -7,13 +7,13 @@ import { insertLog } from "../plugins/agent-memory/distill-state";
 import { distillStatusLines } from "../plugins/agent-memory/distill-state";
 import { insertRun, latencyStats, recentRuns, type RunRecord } from "../plugins/agent-memory/injection";
 import { appendLog, lastError, logLine, queryLogs } from "../plugins/agent-memory/log";
-import { closeOps, insertEntry, openOpsDb, opsHandle, opsSchemaVersion, retentionDays } from "../plugins/agent-memory/ops-db";
+import { closeOps, insertEntry, openOpsDb, opsHandle, retentionDays } from "../plugins/agent-memory/ops-db";
+import { schemaVersion } from "../plugins/agent-memory/sqlite";
 import { dbErrorsPath, opsDbPath } from "../plugins/agent-memory/paths";
 import { registerTools } from "../plugins/agent-memory/tools";
-import { diagLines, useScratchDir } from "./agent-memory-helpers";
+import { DAY, diagLines, useScratchDir } from "./agent-memory-helpers";
 
 const scratch = useScratchDir();
-const DAY = 86_400_000;
 const CLI = join(import.meta.dir, "../plugins/agent-memory/cli.ts");
 
 const tablesOf = (db: Database) => (db.query("SELECT name FROM sqlite_master WHERE type IN ('table', 'view')").all() as Array<{ name: string }>).map((r) => r.name);
@@ -42,7 +42,7 @@ test("a fresh install creates the log table, its indexes and its FTS index only 
   const indexes = (ops.query("SELECT name FROM sqlite_master WHERE type='index' AND tbl_name='log'").all() as any[]).map((r) => r.name);
   expect(indexes).toEqual(expect.arrayContaining(["log_ts_idx", "log_kind_ts_idx", "log_session_ts_idx"]));
   expect((ops.query("PRAGMA journal_mode").get() as any).journal_mode).toBe("wal");
-  expect(opsSchemaVersion(ops)).toBe(3);
+  expect(schemaVersion(ops)).toBe(3);
   ops.close();
 });
 
@@ -182,51 +182,17 @@ test("db-errors.log is trimmed to a size cap", () => {
   expect(dbErrors().split("\n").at(-2)).toContain("lost diag/error");
 });
 
-test("the old tables and files are imported once into the log table and then removed", () => {
-  const dir = scratch.dir();
-  const path = opsDbPath();
-  const old = new Database(path, { create: true });
+test("opening an ops.db of schema v2 or older drops the old log tables and creates the log table", () => {
+  const old = new Database(opsDbPath(), { create: true });
   old.run("CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL); INSERT INTO meta VALUES ('schema_version', '2')");
-  old.run("CREATE TABLE injection_log (id INTEGER PRIMARY KEY, session_id TEXT NOT NULL, message_id TEXT, trigger TEXT NOT NULL, started_at INTEGER NOT NULL, landed_at INTEGER, haiku_ms INTEGER, search_ms INTEGER, total_ms INTEGER, skipped_reason TEXT, query_json TEXT, hit_ids_json TEXT, kept_ids_json TEXT, new_ids_json TEXT, hits_json TEXT, injected_chars INTEGER NOT NULL DEFAULT 0, landed_before_turn_end INTEGER, error TEXT)");
-  old.run("CREATE TABLE distill_log (id INTEGER PRIMARY KEY, session_id TEXT NOT NULL, from_seq INTEGER, to_seq INTEGER, started_at INTEGER NOT NULL, ms INTEGER, haiku_ms INTEGER, episodes_n INTEGER NOT NULL DEFAULT 0, facts_written_n INTEGER NOT NULL DEFAULT 0, facts_rejected_n INTEGER NOT NULL DEFAULT 0, facts_by_kind_json TEXT, rejections_json TEXT, error TEXT)");
-  const when = Date.now() - DAY;
-  old.run(`INSERT INTO injection_log(session_id, message_id, trigger, started_at, landed_at, haiku_ms, total_ms, query_json, hit_ids_json, landed_before_turn_end) VALUES ('s1', 'm1', 'prompt', ${when}, ${when + 5}, 1, 900, '{"fts":["gerrit","ssh"]}', '["p1","p2"]', 1)`);
-  old.run(`INSERT INTO injection_log(session_id, trigger, started_at, error) VALUES ('s1', 'prompt', ${when + 1}, 'bedrock down')`);
-  old.run(`INSERT INTO distill_log(session_id, from_seq, to_seq, started_at, ms, episodes_n, facts_written_n) VALUES ('s2', 3, 9, ${when}, 40, 1, 2)`);
+  old.run("CREATE TABLE injection_log (id INTEGER PRIMARY KEY, started_at INTEGER NOT NULL)");
+  old.run("CREATE TABLE distill_log (id INTEGER PRIMARY KEY, started_at INTEGER NOT NULL)");
   old.close();
-  writeFileSync(join(dir, "facts-writes.log"), `${JSON.stringify({ ts: new Date(when).toISOString(), sessionId: "s2", actor: "distiller", kind: "knowledge", path: "a/b.md", mode: "append", before: "", after: "gerrit uses http" })}\nnot json\n`);
-  writeFileSync(join(dir, "agent-memory.log"), `[${new Date(when).toISOString()}] ERROR capture of s1 failed: boom\n[${new Date(when).toISOString()}] INFO started\nwrapped continuation line\n`);
-
   const ops = openOpsDb();
   expect(tablesOf(ops)).not.toContain("injection_log");
   expect(tablesOf(ops)).not.toContain("distill_log");
-  expect(existsSync(join(dir, "facts-writes.log"))).toBe(false);
-  expect(existsSync(join(dir, "agent-memory.log"))).toBe(false);
-  const rows = queryLogs(ops, { limit: 100 }).reverse();
-  expect(rows.map((r) => [r.kind, r.level])).toEqual(expect.arrayContaining([["recall", "info"], ["recall", "error"], ["distill", "info"], ["audit", "info"], ["diag", "error"], ["diag", "info"]]));
-  expect(rows).toHaveLength(6);
-  expect(recentRuns(ops, 5).find((r) => r.messageId === "m1")).toMatchObject({ totalMs: 900, hitIds: ["p1", "p2"], landedBeforeTurnEnd: true, startedAt: when });
-  expect(queryLogs(ops, { kind: "distill" })[0]).toMatchObject({ sessionId: "s2", ref: "3-9", durationMs: 40, data: { factsWritten: 2, episodes: 1 } });
-  expect(queryLogs(ops, { kind: "audit", search: "gerrit http" })[0]).toMatchObject({ ts: when, ref: "a/b.md", data: { actor: "distiller" } });
-  expect(queryLogs(ops, { kind: "diag", level: "error" })[0].text).toBe("capture of s1 failed: boom");
-  ops.close();
-
-  openOpsDb().close();
-  const again = openOpsDb();
-  expect(count(again)).toBe(6);
-  again.close();
-});
-
-test("a migration that cannot import drops the old tables and still opens", () => {
-  const old = new Database(opsDbPath(), { create: true });
-  old.run("CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL); INSERT INTO meta VALUES ('schema_version', '1')");
-  old.run("CREATE TABLE injection_log (id INTEGER PRIMARY KEY, started_at INTEGER NOT NULL, query_json TEXT)");
-  old.run("INSERT INTO injection_log VALUES (1, 5, '{not json')");
-  old.close();
-  const ops = openOpsDb();
-  expect(tablesOf(ops)).not.toContain("injection_log");
   expect(tablesOf(ops)).toContain("log");
-  expect(dbErrors()).toContain("importing the old logs failed");
+  expect(schemaVersion(ops)).toBe(3);
   ops.close();
 });
 

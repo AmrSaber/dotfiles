@@ -7,10 +7,11 @@ import { checkPath, editParagraph, writeFact } from "./facts-write";
 import { alreadyRecorded, checkChange, PREFERENCES, restatesPreference, type Kind, type SourceScope } from "./distill-validate";
 import { logLine } from "./log";
 import { search } from "./search";
-import { expandIdentifiers } from "./text";
+import { clip, expandIdentifiers } from "./text";
+import { isoDay, isoMinute } from "./time";
 
-export const MAX_CHANGES = 4;
-export const MAX_REMOVES = 2;
+const MAX_CHANGES = 4;
+const MAX_REMOVES = 2;
 export const OBSERVATION_CHARS = 6000;
 const PARAGRAPH_VIEW_CHARS = 1200;
 const MESSAGE_VIEW_CHARS = 1200;
@@ -34,6 +35,12 @@ export interface SessionRow {
   tools: Array<{ name: string }>;
 }
 
+export const SESSION_ROW_COLUMNS = "id, seq, role, ts, text, tools";
+
+export function toSessionRow(row: any): SessionRow {
+  return { ...row, tools: JSON.parse(row.tools || "[]") };
+}
+
 export interface RunState {
   db: Database;
   sessionID: string;
@@ -55,7 +62,7 @@ export interface ActionOutcome {
   label: string;
 }
 
-export const ACTION_TYPES = ["search_facts", "read_fact", "search_memory", "read_session", "write_fact", "replace_fact", "remove_fact", "finish"] as const;
+const ACTION_TYPES = ["search_facts", "read_fact", "search_memory", "read_session", "write_fact", "replace_fact", "remove_fact", "finish"] as const;
 
 const HINTS: Record<string, string> = {
   not_read_in_this_run: "Call read_fact on this path first, then use the paragraph number it shows.",
@@ -146,10 +153,10 @@ function searchMemoryAction(state: RunState, a: Record<string, any>): ActionOutc
   const lines: string[] = [];
   const base = { terms, excludeSession: state.sessionID, recallOnly: true };
   if (kinds.includes("episodes")) {
-    for (const hit of searchEpisodes(state.db, { ...base, limit: 4 })) lines.push(`- episode "${hit.episode?.title}" (${date(hit.ts)}, ${hit.sessionTitle ?? hit.sessionId}): ${clip(hit.snippet, 300)}`);
+    for (const hit of searchEpisodes(state.db, { ...base, limit: 4 })) lines.push(`- episode "${hit.episode?.title}" (${isoDay(hit.ts)}, ${hit.sessionTitle ?? hit.sessionId}): ${clip(hit.snippet, 300)}`);
   }
   if (kinds.includes("messages")) {
-    for (const hit of search(state.db, { ...base, limit: 5, perSessionCap: 2 })) lines.push(`- ${hit.role} ${date(hit.ts)} (${hit.sessionTitle ?? hit.sessionId}): ${clip(hit.snippet, 300)}`);
+    for (const hit of search(state.db, { ...base, limit: 5, perSessionCap: 2 })) lines.push(`- ${hit.role} ${isoDay(hit.ts)} (${hit.sessionTitle ?? hit.sessionId}): ${clip(hit.snippet, 300)}`);
   }
   return { observation: lines.length ? `${lines.join("\n")}\n(Other sessions: evidence only, never a source to cite.)` : "no matches.", label: `ok: ${lines.length}` };
 }
@@ -160,13 +167,13 @@ function readSessionAction(state: RunState, a: Record<string, any>): ActionOutco
   const after = number(a.after_seq);
   const before = number(a.before_seq) ?? state.scope.fromSeq;
   const rows = (after !== undefined
-    ? state.db.query("SELECT id, seq, role, ts, text, tools FROM messages WHERE session_id = ? AND seq > ? ORDER BY seq LIMIT ?").all(state.sessionID, after, count)
-    : (state.db.query("SELECT id, seq, role, ts, text, tools FROM messages WHERE session_id = ? AND seq < ? ORDER BY seq DESC LIMIT ?").all(state.sessionID, before, count) as any[]).reverse()) as any[];
+    ? state.db.query(`SELECT ${SESSION_ROW_COLUMNS} FROM messages WHERE session_id = ? AND seq > ? ORDER BY seq LIMIT ?`).all(state.sessionID, after, count)
+    : (state.db.query(`SELECT ${SESSION_ROW_COLUMNS} FROM messages WHERE session_id = ? AND seq < ? ORDER BY seq DESC LIMIT ?`).all(state.sessionID, before, count) as any[]).reverse()) as any[];
   if (!rows.length) return { observation: "no messages in that direction.", label: "ok: 0" };
   const lines: string[] = [];
   let size = 0;
   for (const row of rows) {
-    const line = `#${row.seq} ${formatMessage({ ...row, tools: JSON.parse(row.tools || "[]") }, MESSAGE_VIEW_CHARS)}`;
+    const line = `#${row.seq} ${formatMessage(toSessionRow(row), MESSAGE_VIEW_CHARS)}`;
     if (size + line.length > OBSERVATION_CHARS) break;
     size += line.length + 2;
     lines.push(line);
@@ -307,16 +314,9 @@ function applied(state: RunState, verdict: FactVerdict, observation: string, rem
 export function formatMessage(row: SessionRow, limit: number): string {
   const text = row.text.length > limit ? `${row.text.slice(0, limit)}… [clipped]` : row.text;
   const tools = row.tools.length ? `\n  tools called: ${[...new Set(row.tools.map((tool) => tool.name))].join(", ")}` : "";
-  return `[${row.id}] ${row.role} ${new Date(row.ts).toISOString().slice(0, 16).replace("T", " ")}:\n${text}${tools}`;
+  return `[${row.id}] ${row.role} ${isoMinute(row.ts)}:\n${text}${tools}`;
 }
 
 function termList(value: unknown): string[] {
   return (Array.isArray(value) ? value : []).filter((term): term is string => typeof term === "string" && !!term.trim()).map((term) => term.trim().slice(0, 80)).slice(0, 8);
-}
-
-const date = (ms: number) => new Date(ms).toISOString().slice(0, 10);
-
-export function clip(text: string, max: number): string {
-  const flat = text.replace(/\s+/g, " ").trim();
-  return flat.length > max ? `${flat.slice(0, max)}…` : flat;
 }

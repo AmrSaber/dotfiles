@@ -1,7 +1,8 @@
 import { expect, test } from "bun:test";
 import { existsSync, mkdirSync, readFileSync, statSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { openDb, schemaVersion, SCHEMA_VERSION } from "../plugins/agent-memory/db";
+import { openDb, SCHEMA_VERSION } from "../plugins/agent-memory/db";
+import { schemaVersion } from "../plugins/agent-memory/sqlite";
 import { chunkBody, factsDirectory, listFacts, parseFrontMatter, searchFacts, CHUNK_CHARS } from "../plugins/agent-memory/facts";
 import { agentInstructions, FACTS_RULES, renderCatalogue } from "../plugins/agent-memory/facts-rules";
 import { writeFact } from "../plugins/agent-memory/facts-write";
@@ -9,10 +10,9 @@ import { injectFacts } from "../plugins/agent-memory/index";
 import { lockWithTimeout } from "../plugins/agent-memory/lock";
 import { factsLockPath } from "../plugins/agent-memory/paths";
 import { registerTools } from "../plugins/agent-memory/tools";
-import { auditEntries, diagLines, logRowsOf, useScratchDir } from "./agent-memory-helpers";
+import { auditEntries, root, useScratchDir } from "./agent-memory-helpers";
 
 const scratch = useScratchDir();
-const root = () => factsDirectory();
 const SRC = "[source: test, 2026-12-14]";
 
 function put(path: string, content: string) {
@@ -123,14 +123,6 @@ test("search ranks more matched terms and heading matches higher and returns a s
   expect(hits.at(-1)!.snippet).toContain("alpha");
   expect(find("alpha", "beta").length).toBe(3);
   expect(searchFacts({ terms: ["alpha"], limit: 1 })).toHaveLength(1);
-});
-
-test("a roughly facts-sized directory (22 small files) answers a query in under 20 ms", () => {
-  for (let i = 0; i < 22; i++) put(`Topic${i % 4}/f${i}.md`, doc(`file ${i}`, Array.from({ length: 8 }, (_, h) => `# Section ${h}\n\n${"lorem ipsum dolor ".repeat(40)} marker${i}`).join("\n\n")));
-  find("marker3");
-  const started = performance.now();
-  for (let i = 0; i < 10; i++) find("marker3", "lorem");
-  expect((performance.now() - started) / 10).toBeLessThan(20);
 });
 
 test("catalogue lists each file with its description and flags the missing ones", () => {

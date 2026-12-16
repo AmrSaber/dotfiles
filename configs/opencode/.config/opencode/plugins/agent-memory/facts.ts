@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { readdirSync, readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { isAbsolute, join, relative, resolve } from "node:path";
-import { collectTerms, makeSnippet } from "./search";
+import { clamp, collectTerms, makeSnippet } from "./search";
 import { expandIdentifiers, identifierWords, redact } from "./text";
 import type { Fact } from "./facts-rules";
 
@@ -39,7 +39,7 @@ export function listFacts(root: string): Fact[] {
   return listFactPaths(root).map((path) => ({ path, description: parseFrontMatter(readFileSync(path, "utf8")).description }));
 }
 
-export function listFactPaths(root: string): string[] {
+function listFactPaths(root: string): string[] {
   const files: string[] = [];
   const visit = (directory: string) => {
     for (const entry of readdirSync(directory, { withFileTypes: true })) {
@@ -151,7 +151,7 @@ export function searchFacts(input: { terms: string[]; includeAll?: boolean; limi
     return { term, alternatives: [term, ...(identifierWords(raw).length ? [identifierWords(raw).join(" ")] : [])] };
   }).filter((group) => group.term);
   if (!terms.length) return [];
-  const limit = Math.min(50, Math.max(1, Math.floor(input.limit ?? 10)));
+  const limit = clamp(input.limit ?? 10, 1, 50);
   const includeAll = input.includeAll ?? false;
   const root = input.root ?? factsDirectory();
   const snippetTerms = terms.flatMap((group) => group.alternatives);

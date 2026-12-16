@@ -1,6 +1,6 @@
 import type { Database } from "bun:sqlite";
 import { sha } from "./facts";
-import { buildMatch, collectTerms, type Hit, type SearchInput } from "./search";
+import { buildMatch, clamp, collectTerms, notSubagent, scopeFilters, type Hit, type SearchInput } from "./search";
 import { expandIdentifiers, redact } from "./text";
 
 export interface EpisodeInput {
@@ -27,7 +27,7 @@ export interface EpisodeRow {
 export const EPISODE_BOOST = 1.2;
 const SUMMARY_CHARS = 600;
 
-export function episodeKey(sessionId: string, fromSeq: number, toSeq: number, title: string): string {
+function episodeKey(sessionId: string, fromSeq: number, toSeq: number, title: string): string {
   return sha(`${sessionId}\0${fromSeq}\0${toSeq}\0${title}`);
 }
 
@@ -53,13 +53,9 @@ export function searchEpisodes(db: Database, input: SearchInput): Hit[] {
   if (!match) return [];
   const where = ["episodes_fts MATCH ?"];
   const params: Array<string | number> = [match];
-  if (input.sessionIds?.length) { where.push(`e.session_id IN (${input.sessionIds.map(() => "?").join(",")})`); params.push(...input.sessionIds); }
-  if (input.excludeSession) { where.push("e.session_id != ?"); params.push(input.excludeSession); }
-  if (input.since !== undefined) { where.push("e.created_at >= ?"); params.push(input.since); }
-  if (input.before !== undefined) { where.push("e.created_at < ?"); params.push(input.before); }
-  if (input.directory) { where.push("s.directory LIKE ? ESCAPE '\\'"); params.push(`${input.directory.replace(/[\\%_]/g, (c) => `\\${c}`)}%`); }
-  if (input.recallOnly) where.push("s.parent_id IS NULL AND NOT EXISTS (SELECT 1 FROM messages f WHERE f.session_id = e.session_id AND f.seq = 1 AND f.text LIKE 'You are a subagent%')");
-  const limit = Math.min(100, Math.max(1, Math.floor(input.limit ?? 10)));
+  scopeFilters(input, { session: "e.session_id", ts: "e.created_at" }, where, params);
+  if (input.recallOnly) where.push(notSubagent("e.session_id"));
+  const limit = clamp(input.limit ?? 10, 1, 100);
   const offset = Math.max(0, Math.floor(input.offset ?? 0));
   let rows: any[];
   try {

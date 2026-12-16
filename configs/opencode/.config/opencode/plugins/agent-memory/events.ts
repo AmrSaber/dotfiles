@@ -44,7 +44,3 @@ function sleep(ms: number, signal: AbortSignal): Promise<void> {
     signal.addEventListener("abort", () => { clearTimeout(timer); resolve(); }, { once: true });
   });
 }
-
-export function isDisabled(value: string | undefined): boolean {
-  return ["false", "0", "no"].includes(value?.trim().toLowerCase() ?? "");
-}

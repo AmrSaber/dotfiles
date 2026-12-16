@@ -1,7 +1,7 @@
 import type { Plugin } from "@opencode/plugin";
 import type { Database } from "bun:sqlite";
 import { captureNow } from "./capture";
-import { openDb } from "./db";
+import { openDb, withDb } from "./db";
 import { distillSession, type DistillDeps, type SessionResult } from "./distill";
 import { distillEnabled, dueSessions, getState, idleLimitMs, pendingTurns, turnLimit } from "./distill-state";
 import { subscribeTurnEnds } from "./events";
@@ -28,7 +28,7 @@ export interface DistillOptions {
 
 const MAX_QUEUE = 500;
 
-export function distillConcurrency(): number {
+function distillConcurrency(): number {
   const value = Math.floor(Number(process.env.AGENT_MEMORY_DISTILL_CONCURRENCY));
   return value >= 1 ? Math.min(value, 8) : 2;
 }
@@ -93,12 +93,7 @@ export async function registerDistill(ctx: Plugin.Context, options: DistillOptio
 
   function startupSweep() {
     try {
-      const db = openDb();
-      try {
-        for (const due of dueSessions(db, now(), { idleMs: idleMs(), turns: turns() })) trigger(due.sessionId);
-      } finally {
-        db.close();
-      }
+      for (const due of withDb((db) => dueSessions(db, now(), { idleMs: idleMs(), turns: turns() }))) trigger(due.sessionId);
     } catch (error) {
       logLine("ERROR", `distill sweep failed: ${String(error)}`);
     }
@@ -170,16 +165,11 @@ export async function registerDistill(ctx: Plugin.Context, options: DistillOptio
   function scheduleRetry(sessionID: string, result: SessionResult) {
     if (result.status !== "failed" && result.status !== "waiting") return;
     try {
-      const db = openDb();
-      try {
-        const state = getState(db, sessionID);
-        if (state?.status !== "retry" || state.nextTryAt === null) return;
-        const timer = setTimeout(() => { timers.delete(timer); trigger(sessionID); }, Math.max(0, state.nextTryAt - now()));
-        timer.unref?.();
-        timers.add(timer);
-      } finally {
-        db.close();
-      }
+      const state = withDb((db) => getState(db, sessionID));
+      if (state?.status !== "retry" || state.nextTryAt === null) return;
+      const timer = setTimeout(() => { timers.delete(timer); trigger(sessionID); }, Math.max(0, state.nextTryAt - now()));
+      timer.unref?.();
+      timers.add(timer);
     } catch (error) {
       logLine("ERROR", `distill: retry schedule failed: ${String(error)}`);
     }

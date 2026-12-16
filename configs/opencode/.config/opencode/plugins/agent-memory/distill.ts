@@ -1,8 +1,8 @@
 import type { Database } from "bun:sqlite";
-import { dirname, join, relative } from "node:path";
-import { fileURLToPath } from "node:url";
+import { relative } from "node:path";
 import { openDb } from "./db";
-import { formatMessage, type FactVerdict, type SessionRow } from "./distill-actions";
+import { isOff } from "./env";
+import { formatMessage, SESSION_ROW_COLUMNS, toSessionRow, type FactVerdict, type SessionRow } from "./distill-actions";
 import { runAgent, type AgentResult } from "./distill-agent";
 import {
   clearDirty, distillEnabled, ensureState, getState, insertLog, markDirty, maxSeq, recordFailure, recordSkipped, resetState, stageDistillWarning,
@@ -15,9 +15,8 @@ import { readFlag } from "./flags";
 import { cheapTerms } from "./gate";
 import { tryLock } from "./lock";
 import { logLine } from "./log";
-import { dataDir } from "./paths";
-
-export type { FactVerdict } from "./distill-actions";
+import { lockPath } from "./paths";
+import { isoDay } from "./time";
 
 export const CHUNK_CHARS = 12_000;
 const MESSAGE_CHARS = 3000;
@@ -25,9 +24,6 @@ const CONTEXT_MESSAGES = 3;
 const CONTEXT_MESSAGE_CHARS = 1200;
 const CONTEXT_CHARS = 3000;
 const SNIPPETS = 5;
-const CLI_PATH = join(dirname(fileURLToPath(import.meta.url)), "cli.ts");
-
-export type StoredRow = SessionRow;
 
 export interface DistillDeps {
   generate: (prompt: string, signal: AbortSignal) => Promise<string>;
@@ -62,7 +58,6 @@ export interface ChunkResult {
   episodes: EpisodeInput[];
   facts: FactVerdict[];
   trace: string;
-  note: string;
   actions: Record<string, number>;
 }
 
@@ -99,7 +94,7 @@ export async function distillSession(deps: DistillDeps, sessionID: string, optio
     const db = openDb();
     try {
       markDirty(db, sessionID);
-      const release = tryLock(join(dataDir(), "locks", `distill-${sessionID}.lock`));
+      const release = tryLock(lockPath(`distill-${sessionID}.lock`));
       if (!release) return { ...total, status: total.runs ? total.status : "busy" };
       try {
         for (;;) {
@@ -137,7 +132,9 @@ async function runIteration(db: Database, deps: DistillDeps, sessionID: string, 
   const skip = skipReason(db, sessionID);
   if (skip) {
     if (!options.dryRun) recordSkipped(db, sessionID, skip, maxSeq(db, sessionID), now());
-    return skipped(total, skip);
+    total.status = "skipped";
+    total.reason = skip;
+    return false;
   }
   if (options.force && !options.dryRun) resetState(db, sessionID);
 
@@ -156,7 +153,7 @@ async function runIteration(db: Database, deps: DistillDeps, sessionID: string, 
       logLine("ERROR", `distill of ${sessionID} failed: ${message}`);
       if (!options.dryRun) {
         const after = recordFailure(db, sessionID, message, now());
-        if (after.status === "failed") stageDistillWarning(sessionID, message, CLI_PATH);
+        if (after.status === "failed") stageDistillWarning(sessionID, message);
         insertLog({ ...logBase(sessionID, chunk, started, now()), error: message });
       }
       total.status = "failed";
@@ -180,12 +177,6 @@ async function runIteration(db: Database, deps: DistillDeps, sessionID: string, 
   return true;
 }
 
-function skipped(total: SessionResult, reason: string): false {
-  total.status = "skipped";
-  total.reason = reason;
-  return false;
-}
-
 // Opt-out and subagent skips move the watermark, so turning memory back on never distills what was said while it was off.
 export function skipReason(db: Database, sessionID: string): string | undefined {
   const parent = (db.query("SELECT parent_id FROM sessions WHERE id = ?").get(sessionID) as { parent_id: string | null } | null)?.parent_id;
@@ -195,9 +186,8 @@ export function skipReason(db: Database, sessionID: string): string | undefined 
   return undefined;
 }
 
-function readMessages(db: Database, sessionID: string, afterSeq: number): StoredRow[] {
-  const rows = db.query("SELECT id, seq, role, ts, text, tools FROM messages WHERE session_id = ? AND seq > ? ORDER BY seq").all(sessionID, afterSeq) as any[];
-  return rows.map((row) => ({ ...row, tools: JSON.parse(row.tools || "[]") }));
+function readMessages(db: Database, sessionID: string, afterSeq: number): SessionRow[] {
+  return (db.query(`SELECT ${SESSION_ROW_COLUMNS} FROM messages WHERE session_id = ? AND seq > ? ORDER BY seq`).all(sessionID, afterSeq) as any[]).map(toSessionRow);
 }
 
 // ---- chunks -----------------------------------------------------------------------------------------
@@ -205,14 +195,14 @@ function readMessages(db: Database, sessionID: string, afterSeq: number): Stored
 export interface Chunk {
   fromSeq: number;
   toSeq: number;
-  rows: StoredRow[];
+  rows: SessionRow[];
   text: string;
 }
 
 // Split on message boundaries. Tool names only, never tool summaries or outputs.
-export function chunkMessages(rows: StoredRow[], maxChars = CHUNK_CHARS): Chunk[] {
+export function chunkMessages(rows: SessionRow[], maxChars = CHUNK_CHARS): Chunk[] {
   const chunks: Chunk[] = [];
-  let current: StoredRow[] = [];
+  let current: SessionRow[] = [];
   let lines: string[] = [];
   let size = 0;
   const flush = () => {
@@ -233,20 +223,16 @@ export function chunkMessages(rows: StoredRow[], maxChars = CHUNK_CHARS): Chunk[
 }
 
 export interface ChunkContext {
-  rows: StoredRow[];
+  rows: SessionRow[];
   text: string;
-}
-
-export function contextEnabled(): boolean {
-  return !["false", "0", "no"].includes(process.env.AGENT_MEMORY_DISTILL_CONTEXT?.trim().toLowerCase() ?? "");
 }
 
 // The messages right before a chunk, so "agreed" or "do that" can be read against what was proposed.
 // Newest ones win: older messages that do not fit the size budget are dropped.
 export function loadContext(db: Database, sessionID: string, beforeSeq: number): ChunkContext {
-  const newestFirst = (db.query("SELECT id, seq, role, ts, text, tools FROM messages WHERE session_id = ? AND seq < ? ORDER BY seq DESC LIMIT ?")
-    .all(sessionID, beforeSeq, CONTEXT_MESSAGES) as any[]).map((row) => ({ ...row, tools: JSON.parse(row.tools || "[]") }) as StoredRow);
-  const rows: StoredRow[] = [];
+  const newestFirst = (db.query(`SELECT ${SESSION_ROW_COLUMNS} FROM messages WHERE session_id = ? AND seq < ? ORDER BY seq DESC LIMIT ?`)
+    .all(sessionID, beforeSeq, CONTEXT_MESSAGES) as any[]).map(toSessionRow);
+  const rows: SessionRow[] = [];
   const lines: string[] = [];
   let size = 0;
   for (const row of newestFirst) {
@@ -283,11 +269,11 @@ async function distillChunk(db: Database, deps: DistillDeps, sessionID: string, 
   const now = deps.now ?? Date.now;
   const root = factsDirectory();
   const title = (db.query("SELECT title FROM sessions WHERE id = ?").get(sessionID) as { title: string | null } | null)?.title ?? null;
-  const earlier = contextEnabled() ? loadContext(db, sessionID, chunk.fromSeq) : { rows: [], text: "" };
+  const earlier = !isOff("AGENT_MEMORY_DISTILL_CONTEXT") ? loadContext(db, sessionID, chunk.fromSeq) : { rows: [], text: "" };
   const scope: SourceScope = { fromSeq: chunk.fromSeq, toSeq: chunk.toSeq, contextIds: new Set(earlier.rows.map((row) => row.id)) };
 
   const agent = await runAgent({
-    db, sessionID, sessionTitle: title, root, today: new Date(now()).toISOString().slice(0, 10), scope,
+    db, sessionID, sessionTitle: title, root, today: isoDay(now()), scope,
     excerpt: { text: chunk.text, ids: chunk.rows.map((row) => row.id) }, context: { text: earlier.text }, ...factsContext(root, chunk.text),
     dryRun: options.dryRun === true, generate: deps.generate, now, callTimeoutMs: deps.timeoutMs, runTimeoutMs: deps.runTimeoutMs, signal: deps.signal,
   });
@@ -301,7 +287,7 @@ async function distillChunk(db: Database, deps: DistillDeps, sessionID: string, 
 function toChunkResult(chunk: Chunk, agent: AgentResult): ChunkResult {
   return {
     fromSeq: chunk.fromSeq, toSeq: chunk.toSeq, modelMs: agent.modelMs, steps: agent.steps, modelCalls: agent.modelCalls, promptChars: agent.promptChars,
-    episodes: agent.episodes, facts: agent.verdicts, trace: agent.trace, note: agent.note, actions: agent.actions,
+    episodes: agent.episodes, facts: agent.verdicts, trace: agent.trace, actions: agent.actions,
   };
 }
 

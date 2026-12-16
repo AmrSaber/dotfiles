@@ -14,7 +14,7 @@ export interface PromptInput {
   stepsLeft: number;
 }
 
-export const SOP = [
+const SOP = [
   "You are the memory distiller of an AI coding agent. You read the NEW conversation excerpt below and keep the agent's long-term memory true and short: episodes (a summary of what happened) and facts (Markdown files).",
   "You work in steps. Each reply is ONE JSON object `{\"actions\":[...]}` with 1 to 6 actions. The system runs them in order and shows you the results in the next prompt. Reply with the JSON only, no prose.",
   "",
@@ -104,7 +104,7 @@ export function buildDistillPrompt(input: PromptInput): string {
     input.log ? `\n# Your steps so far\n${input.log}` : "",
     "",
     `Reply now with ONE JSON object {"actions":[...]}. Steps left including this one: ${input.stepsLeft}.${input.stepsLeft <= 1 ? " This is the last step: call finish." : ""}`,
-  ].filter((part) => part !== undefined).join("\n");
+  ].join("\n");
 }
 
 // The same prompt again, plus the unusable reply and why it failed.

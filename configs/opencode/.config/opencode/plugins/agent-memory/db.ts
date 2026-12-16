@@ -3,6 +3,7 @@ import { existsSync, mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import { logLine } from "./log";
 import { dbPath } from "./paths";
+import { schemaVersion } from "./sqlite";
 import { expandIdentifiers, redact, type ToolRef } from "./text";
 
 export const SCHEMA_VERSION = 8;
@@ -34,52 +35,86 @@ export function openDb(path = dbPath(), options: { readonly?: boolean; busyTimeo
   }
   mkdirSync(dirname(path), { recursive: true });
   const db = new Database(path, { create: true });
-  useTruncateJournal(db);
+  useWal(db);
   db.run(`PRAGMA busy_timeout = ${busyTimeoutMs}`);
   db.run("PRAGMA foreign_keys = ON");
   migrate(db);
   return db;
 }
 
-// memory.db uses a rollback journal that is truncated, not deleted, after each commit: one file, no -wal and -shm
-// files to back up or lose. Only WAL is stored in the file, so every connection sets the mode itself. Leaving WAL
-// needs exclusive access, so a database that is still in WAL waits briefly for other connections to close. When it
-// cannot switch, the process keeps WAL and reports it once; the next restart switches.
+// memory.db runs in WAL mode with synchronous NORMAL: a commit appends to the log without a disk sync, so a write
+// inside the shared server takes about 0.1 ms, and readers in other processes do not block it. WAL is stored in the
+// file, but converting a database from another mode needs exclusive access, so a connection that finds another mode
+// waits briefly for other connections to close. When it cannot convert, it keeps the current mode and reports it
+// once; the next open without other connections converts.
 const SWITCH_ATTEMPTS = 10;
 const SWITCH_WAIT_MS = 50;
 let switchFailureLogged = false;
 
-function useTruncateJournal(db: Database) {
+function useWal(db: Database) {
   db.run(`PRAGMA busy_timeout = ${SWITCH_WAIT_MS}`);
   const attempts = switchFailureLogged ? 1 : SWITCH_ATTEMPTS;
   for (let attempt = 1; ; attempt++) {
     try {
-      const row = db.query("PRAGMA journal_mode = TRUNCATE").get() as { journal_mode: string };
-      if (row.journal_mode === "truncate") return;
+      const row = db.query("PRAGMA journal_mode = WAL").get() as { journal_mode: string };
+      if (row.journal_mode === "wal") {
+        db.run("PRAGMA synchronous = NORMAL");
+        return;
+      }
     } catch (error) {
-      if (!/SQLITE_BUSY|locked/i.test(String(error))) throw error;
+      if (!isBusy(error)) throw error;
     }
     if (attempt >= attempts) break;
     Bun.sleepSync(SWITCH_WAIT_MS);
   }
   if (switchFailureLogged) return;
   switchFailureLogged = true;
-  logLine("WARN", "memory.db stays in WAL mode: another connection holds it, so it cannot switch to TRUNCATE until that closes");
+  logLine("WARN", "memory.db stays in its old journal mode: another connection holds it, so it cannot switch to WAL until that closes");
 }
 
 export function dbExists(path = dbPath()): boolean {
   return existsSync(path);
 }
 
-export function schemaVersion(db: Database): number {
-  const meta = db.query("SELECT name FROM sqlite_master WHERE type='table' AND name='meta'").get();
-  if (!meta) return 0;
-  const row = db.query("SELECT value FROM meta WHERE key='schema_version'").get() as { value: string } | null;
-  return row ? Number(row.value) : 0;
+// Open the database for one piece of work and close it afterwards.
+export function withDb<T>(work: (db: Database) => T, options?: Parameters<typeof openDb>[1]): T {
+  const db = openDb(undefined, options);
+  try {
+    return work(db);
+  } finally {
+    db.close();
+  }
+}
+
+function isBusy(error: unknown): boolean {
+  return (error as { code?: string })?.code === "SQLITE_BUSY" || /database is locked/i.test(String(error));
+}
+
+const WRITE_ATTEMPTS = 3;
+const WRITE_RETRY_MS = 500;
+
+// Run a write inside the shared server, where another process might hold memory.db for a moment. A busy write waits
+// and retries twice without blocking the event loop. Returns whether the write happened; never throws.
+export async function writeWithRetry(what: string, write: () => void): Promise<boolean> {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      write();
+      return true;
+    } catch (error) {
+      if (attempt < WRITE_ATTEMPTS && isBusy(error)) {
+        await Bun.sleep(WRITE_RETRY_MS);
+        continue;
+      }
+      logLine("ERROR", `${what} failed after ${attempt} attempt(s): ${String(error)}`);
+      return false;
+    }
+  }
 }
 
 function migrate(db: Database) {
-  const migrations: Array<(db: Database) => void> = [migrateV1, migrateV2, migrateV3, migrateV4, migrateV5, migrateV6, migrateV7, migrateV8];
+  // Versions 3, 4 and 7 only mark a version number: their schema changes moved to ops.db or were undone by a later step.
+  const noop = () => {};
+  const migrations: Array<(db: Database) => void> = [migrateV1, migrateV2, noop, noop, migrateV5, migrateV6, noop, migrateV8];
   // An up-to-date database must not take the write lock just to open.
   if (schemaVersion(db) >= migrations.length) return;
   // IMMEDIATE so two processes opening a fresh DB cannot both create the schema.
@@ -135,7 +170,6 @@ function migrateV1(db: Database) {
   `);
 }
 
-// The v2 injection log moved to ops.db in v7; a fresh database no longer creates it.
 function migrateV2(db: Database) {
   db.run(`
     CREATE TABLE IF NOT EXISTS session_flags (
@@ -145,13 +179,6 @@ function migrateV2(db: Database) {
     );
   `);
 }
-
-// The injection log's keep columns belong to ops.db now (its schema has them from the start).
-function migrateV3(_db: Database) {}
-
-// Facts index tables. They are gone from v6 (the facts are searched in the Markdown files), but a fresh database
-// still runs this step so every version number keeps its meaning; v6 then drops them.
-function migrateV4(_db: Database) {}
 
 // Distiller state: a per-session watermark and the episodes it wrote. The per-chunk log lives in ops.db.
 function migrateV5(db: Database) {
@@ -211,9 +238,6 @@ function migrateV6(db: Database) {
   `);
 }
 
-// The run logs live in ops.db. This step only marks the version.
-function migrateV7(_db: Database) {}
-
 // The recall ledger: what each session already holds from recall since its last compaction, and the session's epoch.
 // The old log tables are dropped; a database that still had them loses only disposable run history.
 function migrateV8(db: Database) {
@@ -239,7 +263,7 @@ function migrateV8(db: Database) {
   `);
 }
 
-export function upsertSession(db: Database, session: SessionInput) {
+function upsertSession(db: Database, session: SessionInput) {
   db.query(`
     INSERT INTO sessions(id, title, directory, parent_id, created_at, updated_at)
     VALUES (?1, ?2, ?3, ?4, ?5, ?6)

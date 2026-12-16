@@ -1,11 +1,10 @@
 #!/usr/bin/env bun
 // Usage: bun plugins/agent-memory/cli.ts <command> [options]. Run without arguments for help.
 import { parseArgs } from "node:util";
-import { mkdirSync, existsSync, unlinkSync } from "node:fs";
-import { readFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, unlinkSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { backfillFromOpencode, backfillFromPalace, defaultOpencodeDb, defaultPalaceDb } from "./backfill";
-import { openDb, reindex, schemaVersion, SCHEMA_VERSION } from "./db";
+import { openDb, reindex, SCHEMA_VERSION } from "./db";
 import { dbPath } from "./paths";
 import { context, getMessage, listSessions, parseTime, search, status } from "./search";
 import { lastDbError } from "./db-errors";
@@ -13,10 +12,11 @@ import { lastError, queryLogs } from "./log";
 import { latencyStats, recentRuns } from "./injection";
 import { distillSession, type SessionResult } from "./distill";
 import { distillSummary, pendingSessions } from "./distill-state";
-import { closeOps, openOpsDb, OPS_SCHEMA_VERSION, opsReader, opsSchemaVersion, opsStatus, retentionDays } from "./ops-db";
+import { closeOps, openOpsDb, OPS_SCHEMA_VERSION, opsReader, opsStatus, retentionDays } from "./ops-db";
 import { listEpisodes } from "./episodes";
-import { factsDirectory } from "./facts";
 import { generateViaCli } from "./haiku";
+import { schemaVersion } from "./sqlite";
+import { DAY_MS, isoMinute } from "./time";
 
 const HELP = `agent-memory CLI
 
@@ -70,7 +70,7 @@ async function main() {
       });
       const ms = performance.now() - started;
       out({ ms, hits }, () => hits.map((hit, i) =>
-        `${i + 1}. ${iso(hit.ts)} ${hit.role} "${hit.sessionTitle ?? ""}" ${hit.sessionId} ${hit.messageId} (${hit.score.toFixed(2)})\n   ${hit.snippet}`,
+        `${i + 1}. ${isoMinute(hit.ts)} ${hit.role} "${hit.sessionTitle ?? ""}" ${hit.sessionId} ${hit.messageId} (${hit.score.toFixed(2)})\n   ${hit.snippet}`,
       ).join("\n") + `\n${hits.length} hit(s) in ${ms.toFixed(1)} ms`);
       return;
     }
@@ -78,20 +78,20 @@ async function main() {
       const sessions = listSessions(readDb(path), {
         titleQuery: values.title, directory: values.directory, since: parseTime(values.since), before: parseTime(values.before), limit: num(values.limit),
       });
-      out(sessions, () => sessions.map((s) => `${s.id} ${iso(s.lastTs)} ${String(s.messages).padStart(5)} msgs  ${s.title ?? ""}  ${s.directory ?? ""}`).join("\n"));
+      out(sessions, () => sessions.map((s) => `${s.id} ${isoMinute(s.lastTs)} ${String(s.messages).padStart(5)} msgs  ${s.title ?? ""}  ${s.directory ?? ""}`).join("\n"));
       return;
     }
     case "get": {
       requireArg(rest[0], "messageId");
       const message = getMessage(readDb(path), rest[0], num(values.offset), num(values.length));
       if (!message) return fail(`no message ${rest[0]}`);
-      out(message, () => `${iso(message.ts)} ${message.role} #${message.seq} session ${message.sessionId}\n${message.text}\ntools: ${JSON.stringify(message.tools)}`);
+      out(message, () => `${isoMinute(message.ts)} ${message.role} #${message.seq} session ${message.sessionId}\n${message.text}\ntools: ${JSON.stringify(message.tools)}`);
       return;
     }
     case "context": {
       requireArg(rest[0], "messageId");
       const messages = context(readDb(path), rest[0], (values.direction as any) ?? "both", num(values.count) ?? 3);
-      out(messages, () => messages.map((m) => `${m.id === rest[0] ? ">>" : "--"} #${m.seq} ${iso(m.ts)} ${m.role} ${m.id}\n${m.text.slice(0, 1500)}`).join("\n\n"));
+      out(messages, () => messages.map((m) => `${m.id === rest[0] ? ">>" : "--"} #${m.seq} ${isoMinute(m.ts)} ${m.role} ${m.id}\n${m.text.slice(0, 1500)}`).join("\n\n"));
       return;
     }
     case "status": {
@@ -124,7 +124,7 @@ async function main() {
       const stats = latencyStats(db);
       out({ stats, rows }, () => [
         `latency over ${stats.runs} landed LLM runs: avg ${stats.avgMs} ms, p95 ${stats.p95Ms} ms, <1s ${stats.under1s}, 1-2s ${stats.between1and2s}, >2s ${stats.over2s}, landed before turn end ${stats.landedBeforeTurnEndPct ?? "-"}%`,
-        ...rows.map((r) => `#${r.id} ${iso(r.startedAt)} ${r.trigger.padEnd(8)} total=${r.totalMs ?? "-"}ms haiku=${r.haikuMs ?? "-"} search=${r.searchMs ?? "-"} ` +
+        ...rows.map((r) => `#${r.id} ${isoMinute(r.startedAt)} ${r.trigger.padEnd(8)} total=${r.totalMs ?? "-"}ms haiku=${r.haikuMs ?? "-"} search=${r.searchMs ?? "-"} ` +
           `injected=${r.hitIds?.length ?? 0} ` +
           `${r.skippedReason ? `skipped=${r.skippedReason} ` : ""}${r.error ? `error=${r.error.slice(0, 80)}` : ""}`.trimEnd()),
       ].join("\n"));
@@ -136,7 +136,7 @@ async function main() {
     case "distill-trace": return runDistillTrace(path, values.session?.[0], num(values.limit) ?? 1, values.json ?? false);
     case "episodes": {
       const episodes = listEpisodes(readDb(path), { sessionId: values.session?.[0], limit: num(values.limit) });
-      out(episodes, () => episodes.map((e) => `#${e.id} ${iso(e.createdAt)} ${e.sessionId} "${e.sessionTitle ?? ""}" seq ${e.fromSeq}-${e.toSeq}\n  ${e.title}\n  ${e.summary}\n  keywords: ${e.keywords}\n  messages: ${e.messageIds.join(", ")}`).join("\n\n"));
+      out(episodes, () => episodes.map((e) => `#${e.id} ${isoMinute(e.createdAt)} ${e.sessionId} "${e.sessionTitle ?? ""}" seq ${e.fromSeq}-${e.toSeq}\n  ${e.title}\n  ${e.summary}\n  keywords: ${e.keywords}\n  messages: ${e.messageIds.join(", ")}`).join("\n\n"));
       return;
     }
     case "facts-log": {
@@ -172,7 +172,7 @@ function runOps(path: string, action: string | undefined, days: number | undefin
     db.close();
     console.log(json ? JSON.stringify(info, null, 2) : [
       `${info.path}: schema v${info.schemaVersion}, ${(info.bytes / 1_048_576).toFixed(2)} MiB, retention ${info.retentionDays ? `${info.retentionDays} days` : "off"}`,
-      ...Object.entries(info.kinds).map(([kind, k]) => `${kind}: ${k.rows} rows, oldest ${iso(k.oldest)}, newest ${iso(k.newest)}`),
+      ...Object.entries(info.kinds).map(([kind, k]) => `${kind}: ${k.rows} rows, oldest ${isoMinute(k.oldest)}, newest ${isoMinute(k.newest)}`),
     ].join("\n"));
     return;
   }
@@ -181,7 +181,7 @@ function runOps(path: string, action: string | undefined, days: number | undefin
     if (!existsSync(opsPath)) return fail(`ops database not found: ${opsPath}`);
     const used = days ?? retentionDays();
     const db = openOpsDb(opsPath);
-    const deleted = used > 0 ? db.query("DELETE FROM log WHERE ts < ?").run(Date.now() - used * 86_400_000).changes : 0;
+    const deleted = used > 0 ? db.query("DELETE FROM log WHERE ts < ?").run(Date.now() - used * DAY_MS).changes : 0;
     // Rotation on append reuses freed pages, so the file only shrinks here.
     if (deleted) {
       try { db.run("VACUUM"); } catch (error) { console.error(`vacuum skipped: ${String(error)}`); }
@@ -235,7 +235,7 @@ function runDistillTrace(path: string, sessionId: string | undefined, limit: num
   if (json) return console.log(JSON.stringify(rows, null, 2));
   for (const row of rows) {
     const d = row.data;
-    console.log(`run #${row.id} ${iso(row.ts)} seq ${d.fromSeq}-${d.toSeq}: ${d.steps ?? "?"} steps, ${d.modelCalls ?? "?"} model calls, ${row.durationMs ?? "?"} ms, ` +
+    console.log(`run #${row.id} ${isoMinute(row.ts)} seq ${d.fromSeq}-${d.toSeq}: ${d.steps ?? "?"} steps, ${d.modelCalls ?? "?"} model calls, ${row.durationMs ?? "?"} ms, ` +
       `episodes ${d.episodes}, facts written ${d.factsWritten} replaced ${d.replaced ?? 0} removed ${d.removed ?? 0} rejected ${d.factsRejected}${d.error ? `, error: ${d.error}` : ""}`);
     for (const step of Array.isArray(d.trace) ? d.trace : []) {
       if (step.truncated) { console.log("  … trace truncated"); continue; }
@@ -313,7 +313,7 @@ function doctor(path: string, json: boolean) {
   const error = lastError();
   checks.push({ name: "last logged error", ok: !error, detail: error ?? "none" });
   const fallback = lastDbError();
-  checks.push({ name: "db-errors.log", ok: !fallback || Date.now() - fallback.at > 7 * 86_400_000, detail: fallback ? `${fallback.line} (log writes failed; the file is the fallback)` : "none" });
+  checks.push({ name: "db-errors.log", ok: !fallback || Date.now() - fallback.at > 7 * DAY_MS, detail: fallback ? `${fallback.line} (log writes failed; the file is the fallback)` : "none" });
   if (json) console.log(JSON.stringify(checks, null, 2));
   else for (const check of checks) console.log(`${check.ok ? "ok  " : "FAIL"} ${check.name}: ${check.detail}`);
   if (checks.some((check) => !check.ok && check.name !== "last logged error")) process.exitCode = 1;
@@ -323,9 +323,9 @@ function doctor(path: string, json: boolean) {
 function journalCheck(path: string) {
   const name = "journal mode";
   const header = new Uint8Array(readFileSync(path).subarray(0, 20));
-  const leftovers = ["-wal", "-shm"].filter((suffix) => existsSync(path + suffix));
-  if (header[18] === 2) return { name, ok: false, detail: "WAL: another connection kept memory.db from switching to TRUNCATE; it switches on the next open without other connections" };
-  return { name, ok: leftovers.length === 0, detail: leftovers.length ? `rollback journal, but ${leftovers.join(" and ")} remain beside memory.db` : "TRUNCATE (rollback journal), no -wal or -shm files" };
+  return header[18] === 2
+    ? { name, ok: true, detail: "WAL" }
+    : { name, ok: false, detail: "rollback journal: another connection kept memory.db from switching to WAL; it switches on the next open without other connections" };
 }
 
 function opsCheck(ops: ReturnType<typeof opsReader>, path: string) {
@@ -333,7 +333,7 @@ function opsCheck(ops: ReturnType<typeof opsReader>, path: string) {
   if (!ops) return { name, ok: false, detail: existsSync(path) ? `${path} cannot be read (the plugin moves a corrupt file aside on its next write)` : `${path} does not exist (the plugin creates it on start)` };
   try {
     const integrity = (ops.query("PRAGMA integrity_check").all() as Array<{ integrity_check: string }>).map((r) => r.integrity_check).join(", ");
-    const version = opsSchemaVersion(ops);
+    const version = schemaVersion(ops);
     const ok = integrity === "ok" && version === OPS_SCHEMA_VERSION;
     const kinds = Object.entries(opsStatus(ops, path).kinds).map(([kind, k]) => `${k.rows} ${kind}`).join(" + ");
     return { name, ok, detail: `integrity ${integrity}, schema ${version} (expected ${OPS_SCHEMA_VERSION}), ${kinds || "no"} log rows` };
@@ -360,7 +360,5 @@ function fail(message: string) {
   console.error(message);
   process.exitCode = 1;
 }
-
-const iso = (ms: number) => new Date(ms).toISOString().slice(0, 16).replace("T", " ");
 
 if (import.meta.main) await main();

@@ -1,13 +1,11 @@
 import { openDb, upsertMessages } from "../plugins/agent-memory/db";
 import type { DistillDeps } from "../plugins/agent-memory/distill";
 import { getState } from "../plugins/agent-memory/distill-state";
-import { factsDirectory } from "../plugins/agent-memory/facts";
 import { openOpsDb } from "../plugins/agent-memory/ops-db";
 import { logRowsOf } from "./agent-memory-helpers";
 
 export const today = () => new Date().toISOString().slice(0, 10);
 export const mid = (sid: string, n: number) => `msg_${sid.replace(/\W/g, "")}${n}`;
-export const root = () => factsDirectory();
 
 // Alternating user/assistant messages, `count` of them, ids msg_<sid><n>.
 export function seed(sid: string, count = 4, extra: { title?: string; parentId?: string; ts?: number; first?: string } = {}) {

@@ -1,16 +1,19 @@
 import type { Plugin } from "@opencode/plugin";
 import { registerCapture } from "./capture";
+import { isOff } from "./env";
 import { registerDistill } from "./distill-triggers";
 import { factsDirectory, listFacts } from "./facts";
 import { agentInstructions, renderCatalogue } from "./facts-rules";
 import { logLine } from "./log";
-import { closeOps } from "./ops-db";
+import { closeOps, opsHandle } from "./ops-db";
 import { registerRecall } from "./recall";
 import { registerTools } from "./tools";
 
 export async function registerAgentMemory(ctx: Plugin.Context): Promise<() => Promise<void>> {
   const cleanups: Array<() => Promise<void>> = [];
   try {
+    // Open (and migrate) ops.db now, so `doctor` finds the log table right after a restart, not after the first log write.
+    opsHandle();
     cleanups.push(async () => closeOps());
     cleanups.push(await registerCapture(ctx));
     cleanups.push(await registerRecall(ctx));
@@ -31,7 +34,7 @@ export async function registerAgentMemory(ctx: Plugin.Context): Promise<() => Pr
 
 // On by default; AGENT_MEMORY_FACTS=off|0|no turns it off. This replaces the organic-facts plugin.
 export function injectFacts(system: Array<{ type: "text"; text: string }>) {
-  if (["off", "0", "no", "false"].includes(process.env.AGENT_MEMORY_FACTS?.trim().toLowerCase() ?? "")) return;
+  if (isOff("AGENT_MEMORY_FACTS")) return;
   try {
     system.push({ type: "text", text: agentInstructions() });
     const root = factsDirectory();
