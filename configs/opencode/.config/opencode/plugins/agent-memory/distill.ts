@@ -1,6 +1,5 @@
 import type { Database } from "bun:sqlite";
-import { dirname, join, relative } from "node:path";
-import { fileURLToPath } from "node:url";
+import { relative } from "node:path";
 import { openDb } from "./db";
 import { isOff } from "./env";
 import { formatMessage, type FactVerdict, type SessionRow } from "./distill-actions";
@@ -16,7 +15,7 @@ import { readFlag } from "./flags";
 import { cheapTerms } from "./gate";
 import { tryLock } from "./lock";
 import { logLine } from "./log";
-import { dataDir } from "./paths";
+import { lockPath } from "./paths";
 import { isoDay } from "./time";
 
 export const CHUNK_CHARS = 12_000;
@@ -25,7 +24,6 @@ const CONTEXT_MESSAGES = 3;
 const CONTEXT_MESSAGE_CHARS = 1200;
 const CONTEXT_CHARS = 3000;
 const SNIPPETS = 5;
-const CLI_PATH = join(dirname(fileURLToPath(import.meta.url)), "cli.ts");
 
 export interface DistillDeps {
   generate: (prompt: string, signal: AbortSignal) => Promise<string>;
@@ -97,7 +95,7 @@ export async function distillSession(deps: DistillDeps, sessionID: string, optio
     const db = openDb();
     try {
       markDirty(db, sessionID);
-      const release = tryLock(join(dataDir(), "locks", `distill-${sessionID}.lock`));
+      const release = tryLock(lockPath(`distill-${sessionID}.lock`));
       if (!release) return { ...total, status: total.runs ? total.status : "busy" };
       try {
         for (;;) {
@@ -154,7 +152,7 @@ async function runIteration(db: Database, deps: DistillDeps, sessionID: string, 
       logLine("ERROR", `distill of ${sessionID} failed: ${message}`);
       if (!options.dryRun) {
         const after = recordFailure(db, sessionID, message, now());
-        if (after.status === "failed") stageDistillWarning(sessionID, message, CLI_PATH);
+        if (after.status === "failed") stageDistillWarning(sessionID, message);
         insertLog({ ...logBase(sessionID, chunk, started, now()), error: message });
       }
       total.status = "failed";

@@ -3,6 +3,7 @@ import { existsSync, mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import { logLine } from "./log";
 import { dbPath } from "./paths";
+import { schemaVersion } from "./sqlite";
 import { expandIdentifiers, redact, type ToolRef } from "./text";
 
 export const SCHEMA_VERSION = 8;
@@ -61,7 +62,7 @@ function useWal(db: Database) {
         return;
       }
     } catch (error) {
-      if (!/SQLITE_BUSY|locked/i.test(String(error))) throw error;
+      if (!isBusy(error)) throw error;
     }
     if (attempt >= attempts) break;
     Bun.sleepSync(SWITCH_WAIT_MS);
@@ -75,11 +76,39 @@ export function dbExists(path = dbPath()): boolean {
   return existsSync(path);
 }
 
-export function schemaVersion(db: Database): number {
-  const meta = db.query("SELECT name FROM sqlite_master WHERE type='table' AND name='meta'").get();
-  if (!meta) return 0;
-  const row = db.query("SELECT value FROM meta WHERE key='schema_version'").get() as { value: string } | null;
-  return row ? Number(row.value) : 0;
+// Open the database for one piece of work and close it afterwards.
+export function withDb<T>(work: (db: Database) => T, options?: Parameters<typeof openDb>[1]): T {
+  const db = openDb(undefined, options);
+  try {
+    return work(db);
+  } finally {
+    db.close();
+  }
+}
+
+export function isBusy(error: unknown): boolean {
+  return (error as { code?: string })?.code === "SQLITE_BUSY" || /database is locked/i.test(String(error));
+}
+
+const WRITE_ATTEMPTS = 3;
+const WRITE_RETRY_MS = 500;
+
+// Run a write inside the shared server, where another process might hold memory.db for a moment. A busy write waits
+// and retries twice without blocking the event loop. Returns whether the write happened; never throws.
+export async function writeWithRetry(what: string, write: () => void): Promise<boolean> {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      write();
+      return true;
+    } catch (error) {
+      if (attempt < WRITE_ATTEMPTS && isBusy(error)) {
+        await Bun.sleep(WRITE_RETRY_MS);
+        continue;
+      }
+      logLine("ERROR", `${what} failed after ${attempt} attempt(s): ${String(error)}`);
+      return false;
+    }
+  }
 }
 
 function migrate(db: Database) {

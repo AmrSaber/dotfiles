@@ -1,13 +1,18 @@
 import type { Plugin } from "@opencode/plugin";
 import { existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { dirname } from "node:path";
+import { setMeta, upsertMessages, withDb, writeWithRetry, type MessageInput, type SessionInput } from "./db";
 import { isOff } from "./env";
 import { subscribeTurnEnds } from "./events";
 import { lockWithTimeout, tryLock } from "./lock";
 import { logLine } from "./log";
-import { dataDir } from "./paths";
-import { storeSnapshot, type Snapshot } from "./store";
+import { lockPath } from "./paths";
 import { fromAssistantParts } from "./text";
+
+interface Snapshot {
+  session: SessionInput;
+  messages: MessageInput[];
+}
 
 export interface CaptureOptions {
   retryDelayMs?: number;
@@ -36,8 +41,8 @@ export async function registerCapture(ctx: Plugin.Context, options: CaptureOptio
 // before the loser's event happened. The winner checks the marker after it releases the lock and goes around again.
 async function capture(ctx: Plugin.Context, sessionID: string) {
   if (!sessionID) return;
-  const lockFile = join(dataDir(), "locks", `capture-${sessionID}.lock`);
-  const markerFile = join(dataDir(), "locks", `capture-${sessionID}.dirty`);
+  const lockFile = lockPath(`capture-${sessionID}.lock`);
+  const markerFile = lockPath(`capture-${sessionID}.dirty`);
   let release = tryLock(lockFile);
   if (!release) {
     // The second attempt covers a winner that released between the first attempt and the marker.
@@ -62,7 +67,7 @@ async function capture(ctx: Plugin.Context, sessionID: string) {
 
 function markDirty(markerFile: string) {
   try {
-    mkdirSync(join(dataDir(), "locks"), { recursive: true });
+    mkdirSync(dirname(markerFile), { recursive: true });
     writeFileSync(markerFile, "");
   } catch (error) {
     logLine("ERROR", `capture marker failed: ${String(error)}`);
@@ -73,7 +78,7 @@ function markDirty(markerFile: string) {
 // before the capture of that turn finishes. It waits for a capture in progress, so it reads state at least as new as
 // that capture's. Without the lock after the timeout, the idempotent upsert still stores a correct snapshot.
 export async function captureNow(ctx: Plugin.Context, sessionID: string) {
-  const release = await lockWithTimeout(join(dataDir(), "locks", `capture-${sessionID}.lock`));
+  const release = await lockWithTimeout(lockPath(`capture-${sessionID}.lock`));
   try {
     await snapshotAndStore(ctx, sessionID);
   } finally {
@@ -83,7 +88,9 @@ export async function captureNow(ctx: Plugin.Context, sessionID: string) {
 
 async function snapshotAndStore(ctx: Plugin.Context, sessionID: string) {
   const snapshot = await buildSnapshot(ctx, sessionID);
-  if (snapshot.messages.length) await storeSnapshot(snapshot);
+  // A lost write heals itself: every snapshot holds the full session and the upsert is idempotent, so the next
+  // capture of the session stores whatever this one missed.
+  if (snapshot.messages.length) await writeWithRetry(`storing ${sessionID}`, () => writeSnapshot(snapshot));
 }
 
 async function buildSnapshot(ctx: Plugin.Context, sessionID: string): Promise<Snapshot> {
@@ -122,4 +129,12 @@ function toMs(value: unknown): number {
   if (typeof value === "string") return Date.parse(value) || 0;
   const epoch = (value as any)?.epochMilliseconds ?? (value as any)?.epochMillis;
   return typeof epoch === "number" ? epoch : 0;
+}
+
+// This runs synchronously inside the shared server, so a locked database must delay it only briefly.
+function writeSnapshot(snapshot: Snapshot) {
+  withDb((db) => db.transaction(() => {
+    upsertMessages(db, snapshot.session, snapshot.messages);
+    setMeta(db, "last_capture_at", new Date().toISOString());
+  }).immediate(), { busyTimeoutMs: 250 });
 }

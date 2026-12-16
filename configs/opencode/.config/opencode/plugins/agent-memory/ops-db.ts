@@ -3,6 +3,7 @@ import { existsSync, mkdirSync, renameSync, rmSync, statSync } from "node:fs";
 import { dirname } from "node:path";
 import { writeDbError } from "./db-errors";
 import { opsDbPath } from "./paths";
+import { schemaVersion } from "./sqlite";
 
 // ops.db holds the logs table and nothing else of value: it is write-heavy and rotates by age (see appendLog).
 export const OPS_SCHEMA_VERSION = 3;
@@ -48,7 +49,7 @@ export function openOpsDb(path = opsDbPath(), options: { readonly?: boolean } = 
     db.run("PRAGMA synchronous = NORMAL");
     db.transaction(() => {
       db.run("CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)");
-      if (opsSchemaVersion(db) < OPS_SCHEMA_VERSION) createLogTable(db);
+      if (schemaVersion(db) < OPS_SCHEMA_VERSION) createLogTable(db);
       db.run(`INSERT INTO meta(key, value) VALUES('schema_version', '${OPS_SCHEMA_VERSION}') ON CONFLICT(key) DO UPDATE SET value=excluded.value`);
     }).immediate();
   } catch (error) {
@@ -56,13 +57,6 @@ export function openOpsDb(path = opsDbPath(), options: { readonly?: boolean } = 
     throw error;
   }
   return db;
-}
-
-export function opsSchemaVersion(db: Database): number {
-  const meta = db.query("SELECT name FROM sqlite_master WHERE type='table' AND name='meta'").get();
-  if (!meta) return 0;
-  const row = db.query("SELECT value FROM meta WHERE key='schema_version'").get() as { value: string } | null;
-  return row ? Number(row.value) : 0;
 }
 
 // One table for every kind of log row. The per-kind tables of schema v1 and v2 held disposable run history, so they are dropped.
@@ -164,7 +158,7 @@ export interface OpsStatus {
 export function opsStatus(db: Database, path = opsDbPath()): OpsStatus {
   const rows = db.query("SELECT kind, COUNT(*) AS rows, MIN(ts) AS oldest, MAX(ts) AS newest FROM log GROUP BY kind").all() as Array<{ kind: string; rows: number; oldest: number; newest: number }>;
   return {
-    path, bytes: statSync(path).size, schemaVersion: opsSchemaVersion(db), retentionDays: retentionDays(),
+    path, bytes: statSync(path).size, schemaVersion: schemaVersion(db), retentionDays: retentionDays(),
     kinds: Object.fromEntries(rows.sort((a, b) => KINDS.indexOf(a.kind as LogKind) - KINDS.indexOf(b.kind as LogKind)).map(({ kind, ...rest }) => [kind, rest])),
   };
 }

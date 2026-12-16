@@ -4,7 +4,7 @@ import { parseArgs } from "node:util";
 import { existsSync, mkdirSync, readFileSync, unlinkSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { backfillFromOpencode, backfillFromPalace, defaultOpencodeDb, defaultPalaceDb } from "./backfill";
-import { openDb, reindex, schemaVersion, SCHEMA_VERSION } from "./db";
+import { openDb, reindex, SCHEMA_VERSION } from "./db";
 import { dbPath } from "./paths";
 import { context, getMessage, listSessions, parseTime, search, status } from "./search";
 import { lastDbError } from "./db-errors";
@@ -12,9 +12,10 @@ import { lastError, queryLogs } from "./log";
 import { latencyStats, recentRuns } from "./injection";
 import { distillSession, type SessionResult } from "./distill";
 import { distillSummary, pendingSessions } from "./distill-state";
-import { closeOps, openOpsDb, OPS_SCHEMA_VERSION, opsReader, opsSchemaVersion, opsStatus, retentionDays } from "./ops-db";
+import { closeOps, openOpsDb, OPS_SCHEMA_VERSION, opsReader, opsStatus, retentionDays } from "./ops-db";
 import { listEpisodes } from "./episodes";
 import { generateViaCli } from "./haiku";
+import { schemaVersion } from "./sqlite";
 import { DAY_MS, isoMinute } from "./time";
 
 const HELP = `agent-memory CLI
@@ -332,7 +333,7 @@ function opsCheck(ops: ReturnType<typeof opsReader>, path: string) {
   if (!ops) return { name, ok: false, detail: existsSync(path) ? `${path} cannot be read (the plugin moves a corrupt file aside on its next write)` : `${path} does not exist (the plugin creates it on start)` };
   try {
     const integrity = (ops.query("PRAGMA integrity_check").all() as Array<{ integrity_check: string }>).map((r) => r.integrity_check).join(", ");
-    const version = opsSchemaVersion(ops);
+    const version = schemaVersion(ops);
     const ok = integrity === "ok" && version === OPS_SCHEMA_VERSION;
     const kinds = Object.entries(opsStatus(ops, path).kinds).map(([kind, k]) => `${k.rows} ${kind}`).join(" + ");
     return { name, ok, detail: `integrity ${integrity}, schema ${version} (expected ${OPS_SCHEMA_VERSION}), ${kinds || "no"} log rows` };

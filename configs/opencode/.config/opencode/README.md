@@ -20,9 +20,11 @@ agent-memory stores every user and assistant message in one SQLite database and 
 | --- | --- |
 | `plugins/agent-memory.ts` | Flat entry that OpenCode discovers. Calls `registerAgentMemory`. |
 | `plugins/agent-memory/index.ts` | Register capture, recall and tools; return one cleanup. |
-| `plugins/agent-memory/capture.ts` | Subscribe to turn-end events and the compaction hook; build the snapshot; per-session lock and dirty marker; `captureNow` for the distiller. |
-| `plugins/agent-memory/store.ts` | Upsert a snapshot into `memory.db` in one transaction with a short lock wait and bounded retries. |
-| `plugins/agent-memory/db.ts` | Open the database, run migrations, upsert messages, reindex. |
+| `plugins/agent-memory/capture.ts` | Subscribe to turn-end events and the compaction hook; build the snapshot; per-session lock and dirty marker; store it in `memory.db` in one transaction with a short lock wait and bounded retries; `captureNow` for the distiller. |
+| `plugins/agent-memory/db.ts` | Open the database, run migrations, upsert messages, reindex; `withDb` and the busy-retry write. |
+| `plugins/agent-memory/sqlite.ts` | `hasTable` and `schemaVersion`, shared by both databases. |
+| `plugins/agent-memory/env.ts` | On/off and positive-number environment settings. |
+| `plugins/agent-memory/time.ts` | `DAY_MS` and the two date formats. |
 | `plugins/agent-memory/text.ts` | Redact secrets, expand identifiers, summarize tool input. |
 | `plugins/agent-memory/search.ts` | Search, context, get, list sessions, status. |
 | `plugins/agent-memory/tools.ts` | Register the `memory_*` tools. |
@@ -55,7 +57,7 @@ agent-memory stores every user and assistant message in one SQLite database and 
 | `plugins/agent-memory/episodes.ts` | Insert, search and list episodes. |
 | `plugins/agent-memory/lock.ts` | Non-blocking and timeout `flock` helpers. |
 | `plugins/agent-memory/cli.ts` | Command-line access to all of the above. |
-| `plugins/agent-memory/paths.ts` | Data locations. |
+| `plugins/agent-memory/paths.ts` | Data locations, lock file paths and the CLI path. |
 
 The plugin has no package dependencies. It uses `bun:sqlite`, Node built-ins, and Bun APIs.
 

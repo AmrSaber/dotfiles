@@ -1,7 +1,8 @@
 import { expect, test } from "bun:test";
 import { existsSync, mkdirSync, readFileSync, statSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { openDb, schemaVersion, SCHEMA_VERSION } from "../plugins/agent-memory/db";
+import { openDb, SCHEMA_VERSION } from "../plugins/agent-memory/db";
+import { schemaVersion } from "../plugins/agent-memory/sqlite";
 import { chunkBody, factsDirectory, listFacts, parseFrontMatter, searchFacts, CHUNK_CHARS } from "../plugins/agent-memory/facts";
 import { agentInstructions, FACTS_RULES, renderCatalogue } from "../plugins/agent-memory/facts-rules";
 import { writeFact } from "../plugins/agent-memory/facts-write";

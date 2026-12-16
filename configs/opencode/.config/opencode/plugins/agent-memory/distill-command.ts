@@ -1,5 +1,5 @@
 import type { Plugin } from "@opencode/plugin";
-import { openDb } from "./db";
+import { withDb } from "./db";
 import { distillSession, skipReason, type SessionResult } from "./distill";
 import { distillEnabled } from "./distill-state";
 import { pluginDeps } from "./distill-triggers";
@@ -27,14 +27,9 @@ export async function distillCommand(ctx: Plugin.Context, sessionID: string): Pr
 
 function refuse(sessionID: string): string | undefined {
   if (!distillEnabled()) return "Distillation is disabled for the whole plugin (AGENT_MEMORY_DISTILL).";
-  const db = openDb();
-  try {
-    const reason = skipReason(db, sessionID);
-    if (reason === "opted_out") return "Distillation is off for this session. Turn it on with `/memory on`.";
-    if (reason === "subagent") return "Subagent sessions are not distilled.";
-  } finally {
-    db.close();
-  }
+  const reason = withDb((db) => skipReason(db, sessionID));
+  if (reason === "opted_out") return "Distillation is off for this session. Turn it on with `/memory on`.";
+  if (reason === "subagent") return "Subagent sessions are not distilled.";
   return undefined;
 }
 

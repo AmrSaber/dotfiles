@@ -2,6 +2,8 @@ import type { Database } from "bun:sqlite";
 import { isOff, positiveNumber } from "./env";
 import { appendLog } from "./log";
 import { distillText } from "./log-text";
+import { CLI_PATH } from "./paths";
+import { hasTable } from "./sqlite";
 import { DAY_MS } from "./time";
 
 export type DistillStatus = "ok" | "retry" | "failed" | "skipped";
@@ -226,12 +228,12 @@ export function distillEnabled(): boolean {
 let pendingWarning: string | undefined;
 let warned = false;
 
-export function stageDistillWarning(sessionId: string, error: string, cliPath: string) {
+export function stageDistillWarning(sessionId: string, error: string) {
   if (warned) return;
   warned = true;
   pendingWarning =
     `<memory-warning>Automatic memory distillation keeps failing (session ${sessionId}: ${error.slice(0, 120)}). ` +
-    `Tell the user once, briefly. Details: run \`bun ${cliPath} logs --level error\` or \`bun ${cliPath} doctor\`.</memory-warning>`;
+    `Tell the user once, briefly. Details: run \`bun ${CLI_PATH} logs --level error\` or \`bun ${CLI_PATH} doctor\`.</memory-warning>`;
 }
 
 export function takeDistillWarning(): string | undefined {
@@ -243,8 +245,4 @@ export function takeDistillWarning(): string | undefined {
 export function resetDistillWarning() {
   pendingWarning = undefined;
   warned = false;
-}
-
-function hasTable(db: Database, name: string): boolean {
-  return !!db.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(name);
 }

@@ -2,7 +2,8 @@ import { expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import { getMeta, openDb, reindex, schemaVersion, SCHEMA_VERSION, upsertMessages } from "../plugins/agent-memory/db";
+import { getMeta, openDb, reindex, SCHEMA_VERSION, upsertMessages } from "../plugins/agent-memory/db";
+import { schemaVersion } from "../plugins/agent-memory/sqlite";
 import { expandIdentifiers, redact, summarizeInput } from "../plugins/agent-memory/text";
 import { diagLines, useScratchDir } from "./agent-memory-helpers";
 

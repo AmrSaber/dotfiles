@@ -2,7 +2,8 @@ import { afterEach, expect, test } from "bun:test";
 import { copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { ledgerEntries } from "../plugins/agent-memory/ledger";
-import { openDb, schemaVersion, SCHEMA_VERSION, upsertMessages } from "../plugins/agent-memory/db";
+import { openDb, SCHEMA_VERSION, upsertMessages } from "../plugins/agent-memory/db";
+import { schemaVersion } from "../plugins/agent-memory/sqlite";
 import { chunkMessages, distillSession, loadContext, type StoredRow } from "../plugins/agent-memory/distill";
 import { registerDistill } from "../plugins/agent-memory/distill-triggers";
 import {

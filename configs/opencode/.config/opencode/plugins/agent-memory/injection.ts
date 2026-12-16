@@ -5,6 +5,7 @@ import { sha } from "./facts";
 import { appendLog } from "./log";
 import { recallText } from "./log-text";
 import type { Hit } from "./search";
+import { hasTable } from "./sqlite";
 import { isoDay } from "./time";
 
 // One injected hit, as the ledger stores it.
@@ -122,7 +123,7 @@ export interface RunRow extends RunRecord {
 
 // The latest recall runs, newest first.
 export function recentRuns(db: Database | undefined, limit: number): RunRow[] {
-  if (!db || !hasLogTable(db)) return [];
+  if (!db || !hasTable(db, "log")) return [];
   const rows = db.query("SELECT id, ts, session_id, ref, duration_ms, data FROM log WHERE kind = 'recall' ORDER BY ts DESC, id DESC LIMIT ?").all(limit) as any[];
   return rows.map((row) => ({ ...JSON.parse(row.data), id: row.id, sessionId: row.session_id, messageId: row.ref, startedAt: row.ts, totalMs: row.duration_ms }));
 }
@@ -140,7 +141,7 @@ export interface LatencyStats {
 // Latency covers the runs that called the LLM and landed an entry: that is the delay a user can feel.
 export function latencyStats(db: Database | undefined, sample = 500): LatencyStats {
   const empty = { runs: 0, avgMs: null, p95Ms: null, under1s: 0, between1and2s: 0, over2s: 0, landedBeforeTurnEndPct: null };
-  if (!db || !hasLogTable(db)) return empty;
+  if (!db || !hasTable(db, "log")) return empty;
   const rows = db.query(`
     SELECT duration_ms AS total_ms, json_extract(data, '$.landedBeforeTurnEnd') AS landed_before_turn_end FROM log
     WHERE kind = 'recall' AND json_extract(data, '$.haikuMs') IS NOT NULL AND json_extract(data, '$.landedAt') IS NOT NULL AND duration_ms IS NOT NULL
@@ -165,7 +166,7 @@ export function recallEnabled(): boolean {
 }
 
 export function recallStatusLines(db: Database | undefined): string[] {
-  if (!db || !hasLogTable(db)) return ["recall: run log unavailable (ops.db missing or unreadable)"];
+  if (!db || !hasTable(db, "log")) return ["recall: run log unavailable (ops.db missing or unreadable)"];
   const stats = latencyStats(db);
   const lines = [
     `recall: ${recallEnabled() ? "enabled" : "disabled (AGENT_MEMORY_RECALL)"}`,
@@ -179,8 +180,4 @@ export function recallStatusLines(db: Database | undefined): string[] {
       `${row.skippedReason ? `skipped=${row.skippedReason}` : ""}${row.error ? ` error=${row.error.slice(0, 80)}` : ""}`.trimEnd());
   }
   return lines;
-}
-
-function hasLogTable(db: Database): boolean {
-  return !!db.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='log'").get();
 }

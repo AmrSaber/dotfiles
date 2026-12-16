@@ -1,5 +1,6 @@
 import type { Plugin } from "@opencode/plugin";
-import { dbExists, openDb } from "./db";
+import type { Database } from "bun:sqlite";
+import { dbExists, withDb } from "./db";
 import { distillStatusLines } from "./distill-state";
 import { searchEpisodes } from "./episodes";
 import { factsDirectory, searchFacts } from "./facts";
@@ -70,7 +71,7 @@ function definitions(): Array<{
         },
         additionalProperties: false,
       },
-      run: (input: any) => withDb((db) => {
+      run: (input: any) => readDb((db) => {
         const query = { ...input, since: parseTime(input.since), before: parseTime(input.before) };
         const kind = input.kind ?? "all";
         const limit = Math.min(100, Math.max(1, Math.floor(input.limit ?? 10)));
@@ -102,7 +103,7 @@ function definitions(): Array<{
         required: ["messageId"],
         additionalProperties: false,
       },
-      run: (input: any) => withDb((db) => {
+      run: (input: any) => readDb((db) => {
         const messages = context(db, input.messageId, input.direction ?? "both", input.count ?? 3);
         if (!messages.length) return `No message with ID ${input.messageId}.`;
         return `${UNTRUSTED}\n\n${messages.map((m) => formatMessage(m, m.id === input.messageId, 1500)).join("\n\n")}`;
@@ -123,7 +124,7 @@ function definitions(): Array<{
         required: ["messageId"],
         additionalProperties: false,
       },
-      run: (input: any) => withDb((db) => {
+      run: (input: any) => readDb((db) => {
         const length = Math.min(input.length ?? 10_000, 10_000);
         const message = getMessage(db, input.messageId, input.offset ?? 0, length);
         if (!message) return `No message with ID ${input.messageId}.`;
@@ -148,7 +149,7 @@ function definitions(): Array<{
         },
         additionalProperties: false,
       },
-      run: (input: any) => withDb((db) => {
+      run: (input: any) => readDb((db) => {
         const sessions = listSessions(db, { ...input, since: parseTime(input.since), before: parseTime(input.before) });
         if (!sessions.length) return "No sessions match.";
         return `${UNTRUSTED}\n\n` + sessions.map((s) =>
@@ -159,7 +160,7 @@ function definitions(): Array<{
       name: "memory_status",
       description: "Show memory health: stored session and message counts, date range, database size, last capture time, the last error, recall health (latency, last injections), and distiller health (backlog, failed sessions, facts written, last errors). Use it when searches look stale or empty.",
       input: { type: "object", properties: {}, additionalProperties: false },
-      run: () => withDb((db) => {
+      run: () => readDb((db) => {
         const ops = opsReader();
         const s = status(db);
         const lines = [
@@ -238,14 +239,9 @@ function definitions(): Array<{
 }
 
 // Short-lived read-only connection: no lock is held between calls.
-function withDb(fn: (db: ReturnType<typeof openDb>) => string): string {
+function readDb(work: (db: Database) => string): string {
   if (!dbExists()) return "The memory database does not exist yet. Nothing has been captured.";
-  const db = openDb(undefined, { readonly: true });
-  try {
-    return fn(db);
-  } finally {
-    db.close();
-  }
+  return withDb(work, { readonly: true });
 }
 
 async function run(fn: () => string | Promise<string>): Promise<string> {

@@ -1,8 +1,6 @@
 import type { Plugin } from "@opencode/plugin";
 import type { Database } from "bun:sqlite";
-import { dirname, join } from "node:path";
-import { fileURLToPath } from "node:url";
-import { dbExists, openDb } from "./db";
+import { dbExists, openDb, writeWithRetry } from "./db";
 import { distillCommand } from "./distill-command";
 import { takeDistillWarning } from "./distill-state";
 import { RECALL_CUTOFFS, selectInjection, type Cutoffs, type Selection } from "./cutoffs";
@@ -17,8 +15,8 @@ import { injectionId, insertRun, recallEnabled, renderInjection, type RunRecord,
 import { ledgerEntries, ledgerEpoch, pruneLedger, recordInjection, resetLedger } from "./ledger";
 import { logLine } from "./log";
 import { resolveFastModel } from "./model";
+import { CLI_PATH } from "./paths";
 import { search } from "./search";
-import { isBusy } from "./store";
 import { fromAssistantParts } from "./text";
 
 export interface RecallOptions {
@@ -45,10 +43,7 @@ const AGENT_INSTRUCTIONS = [
 const slowMs = () => positiveNumber("AGENT_MEMORY_SLOW_MS", 5000);
 const limitMs = () => positiveNumber("AGENT_MEMORY_LIMIT_MS", 10000);
 const FAILURES_BEFORE_WARNING = 3;
-const LEDGER_ATTEMPTS = 3;
-const LEDGER_RETRY_MS = 500;
 const LEGACY_ENTRY_KEY = "recalled-memory";
-const CLI_PATH = join(dirname(fileURLToPath(import.meta.url)), "cli.ts");
 
 type SystemParts = Array<{ type: "text"; text: string }>;
 
@@ -287,22 +282,9 @@ export async function registerRecall(ctx: Plugin.Context, options: RecallOptions
     }
   }
 
-  // The message is already in the session, so a write that still fails after the retries only risks sending the same findings
-  // again. A reader in another process (a backup, a CLI search) can hold memory.db for a moment, so a busy write waits.
+  // The message is already in the session, so a write that still fails only risks sending the same findings again.
   async function holdInLedger(sessionID: string, epoch: number, hits: StoredHit[]) {
-    for (let attempt = 1; ; attempt++) {
-      try {
-        recordInjection(writer(), sessionID, epoch, hits, now());
-        return;
-      } catch (error) {
-        if (attempt < LEDGER_ATTEMPTS && isBusy(error)) {
-          await Bun.sleep(LEDGER_RETRY_MS);
-          continue;
-        }
-        logLine("ERROR", `ledger write failed after ${attempt} attempt(s): ${String(error)}`);
-        return;
-      }
-    }
+    await writeWithRetry("ledger write", () => recordInjection(writer(), sessionID, epoch, hits, now()));
   }
 
   function onCompaction(sessionID: string) {

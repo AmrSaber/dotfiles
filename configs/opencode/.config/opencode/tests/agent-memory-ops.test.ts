@@ -7,7 +7,8 @@ import { insertLog } from "../plugins/agent-memory/distill-state";
 import { distillStatusLines } from "../plugins/agent-memory/distill-state";
 import { insertRun, latencyStats, recentRuns, type RunRecord } from "../plugins/agent-memory/injection";
 import { appendLog, lastError, logLine, queryLogs } from "../plugins/agent-memory/log";
-import { closeOps, insertEntry, openOpsDb, opsHandle, opsSchemaVersion, retentionDays } from "../plugins/agent-memory/ops-db";
+import { closeOps, insertEntry, openOpsDb, opsHandle, retentionDays } from "../plugins/agent-memory/ops-db";
+import { schemaVersion } from "../plugins/agent-memory/sqlite";
 import { dbErrorsPath, opsDbPath } from "../plugins/agent-memory/paths";
 import { registerTools } from "../plugins/agent-memory/tools";
 import { diagLines, useScratchDir } from "./agent-memory-helpers";
@@ -42,7 +43,7 @@ test("a fresh install creates the log table, its indexes and its FTS index only 
   const indexes = (ops.query("SELECT name FROM sqlite_master WHERE type='index' AND tbl_name='log'").all() as any[]).map((r) => r.name);
   expect(indexes).toEqual(expect.arrayContaining(["log_ts_idx", "log_kind_ts_idx", "log_session_ts_idx"]));
   expect((ops.query("PRAGMA journal_mode").get() as any).journal_mode).toBe("wal");
-  expect(opsSchemaVersion(ops)).toBe(3);
+  expect(schemaVersion(ops)).toBe(3);
   ops.close();
 });
 
@@ -192,7 +193,7 @@ test("opening an ops.db of schema v2 or older drops the old log tables and creat
   expect(tablesOf(ops)).not.toContain("injection_log");
   expect(tablesOf(ops)).not.toContain("distill_log");
   expect(tablesOf(ops)).toContain("log");
-  expect(opsSchemaVersion(ops)).toBe(3);
+  expect(schemaVersion(ops)).toBe(3);
   ops.close();
 });
 

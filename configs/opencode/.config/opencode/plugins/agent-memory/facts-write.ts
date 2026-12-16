@@ -33,10 +33,15 @@ const fail = (error: string, fix: string): Rejected => ({ ok: false, error, fix 
 export async function writeFact(input: WriteFactInput): Promise<WriteFactResult> {
   const checked = checkInput(input);
   if (!checked.ok) return checked;
+  return underFactsLock(() => apply(input, checked.absolute));
+}
+
+// One writer at a time: the distiller of two sessions, or an agent and a distiller, can write the same file.
+async function underFactsLock<T>(work: () => T): Promise<T | Rejected> {
   const release = await lockWithTimeout(factsLockPath(), 5000);
   if (!release) return fail("Another facts write holds the lock.", "Wait a few seconds and call again.");
   try {
-    return apply(input, checked.absolute);
+    return work();
   } catch (error) {
     return fail(`Write failed: ${String(error)}`, "Check that the facts directory is writable, then retry.");
   } finally {
@@ -65,9 +70,7 @@ export type EditParagraphResult = { ok: true; path: string; before: string; afte
 export async function editParagraph(input: EditParagraphInput): Promise<EditParagraphResult> {
   const located = checkPath(input.root, input.path);
   if (!located.ok) return located;
-  const release = await lockWithTimeout(factsLockPath(), 5000);
-  if (!release) return fail("Another facts write holds the lock.", "Wait a few seconds and call again.");
-  try {
+  return underFactsLock((): EditParagraphResult => {
     if (!existsSync(located.absolute)) return fail(`${input.path} does not exist.`, "Read the file again.");
     const existing = readFileSync(located.absolute, "utf8");
     const paragraphs = splitParagraphs(existing);
@@ -83,11 +86,7 @@ export async function editParagraph(input: EditParagraphInput): Promise<EditPara
     atomicWrite(located.absolute, next);
     record({ path: input.path, mode: input.op, actor: input.actor, sessionId: input.sessionId, kind: input.kind ?? "knowledge", paragraph: target.ordinal, reason: input.reason }, existing, next);
     return { ok: true, path: input.path, before: target.text, after: input.op === "replace" ? input.content! : "" };
-  } catch (error) {
-    return fail(`Write failed: ${String(error)}`, "Check that the facts directory is writable, then retry.");
-  } finally {
-    release();
-  }
+  });
 }
 
 // Drop the paragraph and the blank line that separated it, so no double gap is left behind.

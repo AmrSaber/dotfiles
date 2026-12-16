@@ -1,8 +1,9 @@
 import type { Database } from "bun:sqlite";
 import { existsSync, statSync } from "node:fs";
-import { getMeta, schemaVersion } from "./db";
+import { getMeta } from "./db";
 import { lastError } from "./log";
 import { dbPath } from "./paths";
+import { schemaVersion } from "./sqlite";
 import { identifierWords, type ToolRef } from "./text";
 
 export interface SearchInput {
