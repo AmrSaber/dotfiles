@@ -12,7 +12,6 @@ export interface StoredHit {
   messageId: string;
   sessionId: string;
   ts: number;
-  role: string;
   title: string;
   snippet: string;
   fact?: { path: string; heading: string };
@@ -60,7 +59,7 @@ export function dedupeByText<T extends { snippet: string; ts: number }>(hits: T[
 
 export function toStored(hit: Hit): StoredHit {
   return {
-    messageId: hit.messageId, sessionId: hit.sessionId, ts: hit.ts, role: hit.role,
+    messageId: hit.messageId, sessionId: hit.sessionId, ts: hit.ts,
     title: oneLine(hit.sessionTitle ?? "untitled"), snippet: hit.snippet.slice(0, SNIPPET_CHARS),
     ...(hit.fact ? { fact: hit.fact } : {}),
     ...(hit.episode ? { episode: hit.episode } : {}),
@@ -70,10 +69,9 @@ export function toStored(hit: Hit): StoredHit {
 export interface Injection {
   facts: StoredHit[];
   episodes: StoredHit[];
-  messages: StoredHit[];
 }
 
-// Facts are pointers: the agent opens the file. Episodes and messages carry the ids for memory_context and memory_get.
+// Facts are pointers: the agent opens the file. Episodes carry the ids of their source messages for memory_context and memory_get.
 export function renderInjection(injection: Injection, factsRoot: string): { text: string; description: string } {
   const lines = [`<recalled-memory note="${NOTE}">`];
   if (injection.facts.length) {
@@ -83,16 +81,14 @@ export function renderInjection(injection: Injection, factsRoot: string): { text
       lines.push(`- ${join(factsRoot, hit.fact?.path ?? "")}${heading}: ${neutralize(hit.snippet)}`);
     }
   }
-  for (const hit of [...injection.episodes, ...injection.messages]) {
-    const label = hit.episode
-      ? `episode [${isoDay(hit.ts)}] "${oneLine(hit.episode.title)}" (${oneLine(hit.title)}, messageIds=${hit.episode.messageIds.slice(0, 3).join(",")}, sessionId=${hit.sessionId})`
-      : `[${isoDay(hit.ts)}] ${hit.role} in "${hit.title}" (messageId=${hit.messageId}, sessionId=${hit.sessionId})`;
+  for (const hit of injection.episodes) {
+    const label = `episode [${isoDay(hit.ts)}] "${oneLine(hit.episode!.title)}" (${oneLine(hit.title)}, messageIds=${hit.episode!.messageIds.slice(0, 3).join(",")}, sessionId=${hit.sessionId})`;
     lines.push(`${label}\n${neutralize(hit.snippet)}`);
   }
-  if (injection.episodes.length || injection.messages.length) lines.push("Use memory_context/memory_get with a messageId for detail.");
+  if (injection.episodes.length) lines.push("Use memory_context/memory_get with a messageId for detail.");
   lines.push("</recalled-memory>");
   const count = (n: number, noun: string) => (n ? [`${n} ${noun}${n === 1 ? "" : "s"}`] : []);
-  const description = `Recall: ${[...count(injection.facts.length, "fact"), ...count(injection.episodes.length, "episode"), ...count(injection.messages.length, "message")].join(", ")}`;
+  const description = `Recall: ${[...count(injection.facts.length, "fact"), ...count(injection.episodes.length, "episode")].join(", ")}`;
   return { text: lines.join("\n"), description };
 }
 

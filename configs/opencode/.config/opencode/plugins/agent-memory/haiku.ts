@@ -16,7 +16,7 @@ export interface HistoryMessage {
 export interface LedgerEntry {
   id: string;
   date: string;
-  kind: "fact" | "episode" | "message";
+  kind: "fact" | "episode";
   title: string;
   snippet: string;
 }
@@ -25,7 +25,7 @@ const INSTRUCTIONS =
   "You are a memory-recall worker for an AI coding agent. Findings from past sessions and from the facts notes can be added to the conversation. " +
   "Based on the current conversation and on what has already been fetched (listed below, if anything), decide what ADDITIONAL information we need to fetch, " +
   "and write search queries for a memory index. Ask only for what is still missing: never repeat a topic that the fetched items already cover. " +
-  'Reply ONLY strict JSON with double-quoted keys, no prose: {"skip":false,"fts":["up to 6 keywords or short exact phrases likely to appear verbatim in relevant past messages: ' +
+  'Reply ONLY strict JSON with double-quoted keys, no prose: {"skip":false,"fts":["up to 6 keywords or short exact phrases likely to appear verbatim in a relevant episode summary or fact note: ' +
   'project names, identifiers, filenames, rare terms, likely synonyms"]}. A phrase must match exactly, so prefer single words and use a phrase only for a distinctive one. ' +
   'Use "skip":true if the message is a plain acknowledgement or continuation, or if nothing more is needed.';
 

@@ -477,15 +477,15 @@ test("memory_search returns episodes first, and kind limits the search", async (
 });
 
 test("episode hits render with title, session and source ids", () => {
-  const { text: block } = renderInjection({ facts: [], messages: [], episodes: [{
-    messageId: "episode:7", sessionId: "ses_x", ts: Date.parse("2026-12-01"), role: "episode", title: "Gerrit chat", snippet: "Summary text here.",
+  const { text: block } = renderInjection({ facts: [], episodes: [{
+    messageId: "episode:7", sessionId: "ses_x", ts: Date.parse("2026-12-01"), title: "Gerrit chat", snippet: "Summary text here.",
     episode: { id: 7, title: "Gerrit ports", messageIds: ["msg_1", "msg_2"] },
   }] }, "/facts");
   expect(block).toContain('episode [2026-12-01] "Gerrit ports" (Gerrit chat, messageIds=msg_1,msg_2, sessionId=ses_x)');
   expect(block).toContain("Summary text here.");
 });
 
-test("recall finds episodes through Haiku's terms and lists them before messages", async () => {
+test("recall finds episodes through Haiku's terms and injects no raw messages", async () => {
   const old = Date.parse("2026-11-01");
   const db = openDb();
   upsertMessages(db, { id: "past", title: "Old gerrit chat", directory: "/w" }, [
@@ -509,13 +509,13 @@ test("recall finds episodes through Haiku's terms and lists them before messages
     experimental: { generate: { text: async () => ({ text: '{"skip":false,"fts":["gerrit","ssh","29418"]}' }) } },
   };
   // The test index is tiny, so no score reaches the calibrated cutoffs.
-  cleanups.push(await registerRecall(ctx, { cutoffs: { poolPerKind: 25, facts: { minTerms: 2, max: 4 }, episodes: { perTermBm25: 0, max: 5 }, messages: { perTermBm25: 0, maxRank: 3, perSessionCap: 2 } } }));
+  cleanups.push(await registerRecall(ctx, { cutoffs: { poolPerKind: 25, facts: { minTerms: 2, max: 4 }, episodes: { perTermBm25: 0, max: 5 } } }));
   hooks.get("prompt")!({ sessionID: "current", messageID: "msg_now", prompt: { text: "why is the gerrit ssh port blocked again?" }, delivery: "steer" });
   await waitFor(() => sent.length > 0);
   const text = sent[0].text as string;
   expect(text).toContain('episode [');
   expect(text).toContain('"Gerrit SSH port blocked"');
-  expect(text.indexOf("episode [")).toBeLessThan(text.indexOf("assistant in"));
+  expect(text).not.toContain("assistant in");
   const logged = logRowsOf("recall").filter((row) => row.data.hitIds).at(-1)!;
   expect(logged.data.hitIds[0]).toMatch(/^episode:\d+$/);
   const held = openDb();

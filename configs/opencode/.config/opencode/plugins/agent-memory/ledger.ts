@@ -23,7 +23,7 @@ export function recordInjection(db: Database, sessionId: string, epoch: number, 
   `);
   db.transaction(() => {
     for (const hit of hits) {
-      insert.run(sessionId, epoch, hit.messageId, hit.fact ? "fact" : hit.episode ? "episode" : "message",
+      insert.run(sessionId, epoch, hit.messageId, hit.fact ? "fact" : "episode",
         isoDay(hit.ts), hit.fact?.path ?? hit.episode?.title ?? hit.title, hit.snippet, now);
     }
   }).immediate();
@@ -40,10 +40,12 @@ export function resetLedger(db: Database, sessionId: string, now: number) {
   }).immediate();
 }
 
-// Drop the ledger of sessions that have had no injection for the retention period.
+// Drop the ledger of sessions that have had no injection for the retention period, and the rows of raw messages that
+// earlier versions injected: recall no longer reads them.
 export function pruneLedger(db: Database, now: number, days = LEDGER_RETENTION_DAYS) {
   const cutoff = now - days * DAY_MS;
   db.transaction(() => {
+    db.query("DELETE FROM ledger WHERE kind = 'message'").run();
     db.query("DELETE FROM ledger WHERE session_id IN (SELECT session_id FROM ledger GROUP BY session_id HAVING MAX(injected_at) < ?)").run(cutoff);
     db.query("DELETE FROM ledger_epoch WHERE updated_at < ?").run(cutoff);
   }).immediate();

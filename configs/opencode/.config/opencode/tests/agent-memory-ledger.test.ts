@@ -5,7 +5,7 @@ import { ledgerEntries, ledgerEpoch, pruneLedger, recordInjection, resetLedger }
 import { DAY, useScratchDir } from "./agent-memory-helpers";
 
 useScratchDir();
-const hit = (id: string, over: Partial<StoredHit> = {}): StoredHit => ({ messageId: id, sessionId: "x", ts: Date.parse("2026-11-01"), role: "user", title: "T", snippet: `text ${id}`, ...over });
+const hit = (id: string, over: Partial<StoredHit> = {}): StoredHit => ({ messageId: id, sessionId: "x", ts: Date.parse("2026-11-01"), title: "T", snippet: `text ${id}`, ...over });
 
 test("injected hits are stored per session with what the query prompt needs, and a repeat adds nothing", () => {
   const db = openDb();
@@ -13,7 +13,7 @@ test("injected hits are stored per session with what the query prompt needs, and
   recordInjection(db, "s", 0, [hit("m1")], 20);
   recordInjection(db, "other", 0, [hit("m9")], 30);
   expect(ledgerEntries(db, "s")).toEqual([
-    { id: "m1", kind: "message", date: "2026-11-01", title: "T", snippet: "text m1" },
+    { id: "m1", kind: "episode", date: "2026-11-01", title: "T", snippet: "text m1" },
     { id: "fact:a.md#H", kind: "fact", date: "2026-11-01", title: "a.md", snippet: "text fact:a.md#H" },
     { id: "episode:3", kind: "episode", date: "2026-11-01", title: "Ep", snippet: "text episode:3" },
   ]);
@@ -41,13 +41,14 @@ test("a reset deletes the session's rows and bumps its epoch, and both survive a
   again.close();
 });
 
-test("the ledger of a session with no injection for the retention period is dropped, others stay", () => {
+test("the ledger of a session with no injection for the retention period is dropped, others stay, and rows of raw messages go", () => {
   const db = openDb();
   const now = 1_000 * DAY;
   recordInjection(db, "old", 0, [hit("m1")], now - 200 * DAY);
   recordInjection(db, "mixed", 0, [hit("m2")], now - 200 * DAY);
   recordInjection(db, "mixed", 0, [hit("m3")], now - DAY);
   resetLedger(db, "old", now - 200 * DAY);
+  db.query("INSERT INTO ledger(session_id, epoch, item_id, kind, date, title, snippet, injected_at) VALUES ('mixed', 0, 'm-old', 'message', '2026-11-01', 'T', 's', ?)").run(now);
   pruneLedger(db, now);
   expect(ledgerEntries(db, "old")).toEqual([]);
   expect(ledgerEpoch(db, "old")).toBe(0);

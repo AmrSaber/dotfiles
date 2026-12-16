@@ -16,7 +16,6 @@ import { ledgerEntries, ledgerEpoch, pruneLedger, recordInjection, resetLedger }
 import { logLine } from "./log";
 import { resolveFastModel } from "./model";
 import { CLI_PATH } from "./paths";
-import { search } from "./search";
 import { fromAssistantParts } from "./text";
 
 export interface RecallOptions {
@@ -214,11 +213,11 @@ export async function registerRecall(ctx: Plugin.Context, options: RecallOptions
     const searchMs = now() - searchStart;
     const logged = {
       fts: query.fts, ledgerSize: current.length, fetched: selection.fetched, fresh: selection.fresh,
-      passed: { facts: selection.facts.length, episodes: selection.episodes.length, messages: selection.messages.length },
+      passed: { facts: selection.facts.length, episodes: selection.episodes.length },
     };
     if (isStale(state, job)) return { haikuMs, searchMs, query: logged, skippedReason: "superseded" };
 
-    const hits = [...selection.facts, ...selection.episodes, ...selection.messages];
+    const hits = [...selection.facts, ...selection.episodes];
     if (!hits.length) {
       const reason = !sum(selection.fetched) ? "no_hits" : !sum(selection.fresh) ? "already_shown" : "below_cutoff";
       return { haikuMs, searchMs, query: logged, skippedReason: reason };
@@ -261,7 +260,6 @@ export async function registerRecall(ctx: Plugin.Context, options: RecallOptions
   function fetchPool(sessionID: string, terms: string[]) {
     const common = { terms, excludeSession: sessionID, before: Date.now(), limit: cutoffs.poolPerKind, recallOnly: true };
     return {
-      messages: search(reader(), { ...common, perSessionCap: cutoffs.messages.perSessionCap }),
       episodes: searchEpisodes(reader(), common),
       facts: factPool(terms),
     };
@@ -459,8 +457,8 @@ export async function registerRecall(ctx: Plugin.Context, options: RecallOptions
   }
 }
 
-function sum(counts: { messages: number; episodes: number; facts: number }): number {
-  return counts.messages + counts.episodes + counts.facts;
+function sum(counts: { episodes: number; facts: number }): number {
+  return counts.episodes + counts.facts;
 }
 
 function describe(error: unknown): string {
