@@ -1,8 +1,8 @@
 import type { Database } from "bun:sqlite";
-import { existsSync, readdirSync, statSync } from "node:fs";
+import { existsSync, statSync } from "node:fs";
 import { getMeta, schemaVersion } from "./db";
 import { lastError } from "./log";
-import { dbPath, spoolDir } from "./paths";
+import { dbPath } from "./paths";
 import { identifierWords, type ToolRef } from "./text";
 
 export interface SearchInput {
@@ -168,17 +168,8 @@ export function status(db: Database, path = dbPath()) {
     lastMessageTs: range.last,
     dbBytes: existsSync(path) ? statSync(path).size : 0,
     lastCaptureAt: getMeta(db, "last_capture_at") ?? null,
-    spoolBacklog: spoolBacklog(),
     lastError: lastError() ?? null,
   };
-}
-
-export function spoolBacklog(): number {
-  try {
-    return readdirSync(spoolDir()).filter((name) => name.endsWith(".json")).length;
-  } catch {
-    return 0;
-  }
 }
 
 // Accepts epoch milliseconds, an ISO date, or a relative form like "7d" or "12h".

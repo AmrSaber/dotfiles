@@ -1,10 +1,11 @@
 import { afterEach, expect, test } from "bun:test";
-import { chmod, mkdir, readdir, readFile, writeFile } from "node:fs/promises";
+import { mkdir, readdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { registerCapture } from "../plugins/agent-memory/capture";
+import { Database } from "bun:sqlite";
+import { captureNow, registerCapture } from "../plugins/agent-memory/capture";
 import { openDb } from "../plugins/agent-memory/db";
-import { drainSpool } from "../plugins/agent-memory/worker";
-import { logPath, spoolDir } from "../plugins/agent-memory/paths";
+import { spoolDir } from "../plugins/agent-memory/legacy-spool";
+import { dataDir, logPath } from "../plugins/agent-memory/paths";
 import { useScratchDir } from "./agent-memory-helpers";
 
 const scratch = useScratchDir();
@@ -62,20 +63,31 @@ function fakeContext(initial: any[] = messages()) {
   return ctx;
 }
 
-// Run the worker in-process so the test controls timing; one test below uses the real detached launch.
-const inProcessLaunch = () => { launches.count++; drainSpool(); };
-const launches = { count: 0 };
 
-const spoolFiles = async () => (await readdir(spoolDir()).catch(() => [])).filter((name) => name.endsWith(".json"));
+const rowCount = () => {
+  const db = openDb();
+  const n = (db.query("SELECT COUNT(*) AS n FROM messages").get() as any).n;
+  db.close();
+  return n;
+};
+const logText = () => readFile(logPath(), "utf8").catch(() => "");
+const turnEnd = (sessionID = "ses_a") => ({ type: "session.execution.succeeded", data: { sessionID } });
 
-test("a finished turn is spooled, drained by the worker and committed with tools but no output", async () => {
-  launches.count = 0;
+test("a finished turn is stored directly, with tools but no output, and no spool or process appears", async () => {
   const ctx = fakeContext();
-  cleanups.push(await registerCapture(ctx as any, { launch: inProcessLaunch }));
-  await ctx.emit({ type: "session.execution.succeeded", data: { sessionID: "ses_a" } });
+  cleanups.push(await registerCapture(ctx as any));
+  const spawn = Bun.spawn;
+  let spawned = 0;
+  (Bun as any).spawn = (...args: any[]) => { spawned++; return (spawn as any)(...args); };
+  try {
+    await ctx.emit(turnEnd());
+  } finally {
+    (Bun as any).spawn = spawn;
+  }
 
-  expect(launches.count).toBe(1);
-  expect(await spoolFiles()).toEqual([]);
+  expect(spawned).toBe(0);
+  expect(await readdir(dataDir())).not.toContain("spool");
+  expect(await readdir(dataDir())).not.toContain("worker.lock");
   const db = openDb();
   const rows = db.query("SELECT id, role, seq, text, tools FROM messages ORDER BY seq").all() as any[];
   expect(rows.map((r) => [r.id, r.role, r.seq])).toEqual([["msg_1", "user", 1], ["msg_2", "assistant", 2], ["msg_3", "assistant", 3]]);
@@ -89,11 +101,18 @@ test("a finished turn is spooled, drained by the worker and committed with tools
   db.close();
 });
 
+test("the compaction hook captures the session", async () => {
+  const ctx = fakeContext();
+  cleanups.push(await registerCapture(ctx as any));
+  await ctx.hooks.get("compaction")!({ sessionID: "ses_a" });
+  expect(rowCount()).toBe(3);
+});
+
 test("a recall message injected into the history is never captured, so recall cannot feed on itself or reach the distiller", async () => {
   const recall = { type: "synthetic", id: "msg_recall", description: "Recall: 1 fact", text: '<recalled-memory note="x">ZZZRECALLED gerrit finding</recalled-memory>' };
   const ctx = fakeContext([messages()[0], recall, messages()[2]]);
-  cleanups.push(await registerCapture(ctx as any, { launch: inProcessLaunch }));
-  await ctx.emit({ type: "session.execution.succeeded", data: { sessionID: "ses_a" } });
+  cleanups.push(await registerCapture(ctx as any));
+  await ctx.emit(turnEnd());
   await ctx.hooks.get("compaction")!({ sessionID: "ses_a" });
   const db = openDb();
   expect(db.query("SELECT id FROM messages ORDER BY seq").all()).toEqual([{ id: "msg_1" }, { id: "msg_2" }]);
@@ -104,8 +123,8 @@ test("a recall message injected into the history is never captured, so recall ca
 
 test("a repeated capture only adds new and grown messages", async () => {
   const ctx = fakeContext();
-  cleanups.push(await registerCapture(ctx as any, { launch: inProcessLaunch }));
-  await ctx.emit({ type: "session.execution.succeeded", data: { sessionID: "ses_a" } });
+  cleanups.push(await registerCapture(ctx as any));
+  await ctx.emit(turnEnd());
   ctx.messages.push({ type: "user", id: "msg_5", time: { created: 5000 }, text: "next" });
   ctx.messages[2].content[1].text = "Running it. Longer now";
   await ctx.hooks.get("compaction")!({ sessionID: "ses_a" });
@@ -121,114 +140,41 @@ test("a repeated capture only adds new and grown messages", async () => {
 
 test.each(["interrupted", "failed"])("a %s turn is captured too", async (outcome) => {
   const ctx = fakeContext([messages()[0]]);
-  cleanups.push(await registerCapture(ctx as any, { launch: inProcessLaunch }));
+  cleanups.push(await registerCapture(ctx as any));
   await ctx.emit({ type: `session.execution.${outcome}`, data: { sessionID: "ses_a" } });
-  const db = openDb();
-  expect((db.query("SELECT COUNT(*) AS n FROM messages").get() as any).n).toBe(1);
-  db.close();
+  expect(rowCount()).toBe(1);
 });
 
-test("unrelated events are ignored and capture can be switched off", async () => {
+test("unrelated events are ignored, and AGENT_MEMORY_CAPTURE=off disables capture and the spool import", async () => {
+  await mkdir(spoolDir(), { recursive: true });
+  const snapshot = { session: { id: "ses_old" }, messages: [{ id: "m_old", role: "user", ts: 1, text: "queued" }] };
+  await writeFile(join(spoolDir(), "ses_old.000000000000001.aaaa.json"), JSON.stringify(snapshot));
   const ctx = fakeContext();
-  cleanups.push(await registerCapture(ctx as any, { launch: inProcessLaunch }));
-  await ctx.emit({ type: "session.renamed", data: { sessionID: "ses_a" } });
   process.env.AGENT_MEMORY_CAPTURE = " No ";
-  await ctx.emit({ type: "session.execution.succeeded", data: { sessionID: "ses_a" } });
+  cleanups.push(await registerCapture(ctx as any));
+  await ctx.emit({ type: "session.renamed", data: { sessionID: "ses_a" } });
+  await ctx.emit(turnEnd());
   await ctx.hooks.get("compaction")!({ sessionID: "ses_a" });
-  expect(await spoolFiles()).toEqual([]);
-  expect(await readdir(scratch.dir())).toEqual([]);
+  expect(await readdir(scratch.dir())).toEqual(["spool"]);
+  expect(await readdir(spoolDir())).toHaveLength(1);
 });
 
 test("a failing context read is logged and never thrown", async () => {
   const ctx = fakeContext();
   ctx.failContext = true;
-  cleanups.push(await registerCapture(ctx as any, { launch: inProcessLaunch }));
-  await ctx.emit({ type: "session.execution.succeeded", data: { sessionID: "ses_a" } });
+  cleanups.push(await registerCapture(ctx as any));
+  await ctx.emit(turnEnd());
   await ctx.hooks.get("compaction")!({ sessionID: "ses_a" });
-  expect(await readFile(logPath(), "utf8")).toContain("capture of ses_a failed: Error: context boom");
-});
-
-test("a launch failure keeps the spool file and is logged", async () => {
-  const ctx = fakeContext();
-  cleanups.push(await registerCapture(ctx as any, { launch: () => { throw new Error("no bun"); } }));
-  await ctx.emit({ type: "session.execution.succeeded", data: { sessionID: "ses_a" } });
-  expect(await spoolFiles()).toHaveLength(1);
-  expect(await readFile(logPath(), "utf8")).toContain("worker launch failed: Error: no bun");
-});
-
-test("the worker leaves a spool file behind when the database write fails, and retries later", async () => {
-  await mkdir(spoolDir(), { recursive: true });
-  const snapshot = { session: { id: "ses_x" }, messages: [{ id: "m1", role: "user", ts: 1, text: "retry me" }] };
-  await writeFile(join(spoolDir(), "ses_x.000000000000001.aaaa.json"), JSON.stringify(snapshot));
-  // A directory where the DB file should be makes every open fail.
-  await mkdir(join(scratch.dir(), "memory.db"));
-  expect(drainSpool()).toEqual({ files: 0, failed: 0 });
-  expect(await spoolFiles()).toHaveLength(1);
-  expect(await readFile(logPath(), "utf8")).toContain("worker failed");
-  await (await import("node:fs/promises")).rm(join(scratch.dir(), "memory.db"), { recursive: true });
-  expect(drainSpool()).toEqual({ files: 1, failed: 0 });
-  expect(await spoolFiles()).toEqual([]);
-});
-
-test("a corrupt spool file is parked in bad/ and does not block the others", async () => {
-  await mkdir(spoolDir(), { recursive: true });
-  await writeFile(join(spoolDir(), "ses_y.000000000000001.aaaa.json"), "{not json");
-  const good = { session: { id: "ses_y" }, messages: [{ id: "m1", role: "user", ts: 1, text: "fine" }] };
-  await writeFile(join(spoolDir(), "ses_y.000000000000002.bbbb.json"), JSON.stringify(good));
-  expect(drainSpool()).toEqual({ files: 1, failed: 1 });
-  expect(await readdir(join(spoolDir(), "bad"))).toHaveLength(1);
-  expect(await spoolFiles()).toEqual([]);
-});
-
-test("a worker exits cleanly while another process holds the flock, and works once it is released", async () => {
-  await mkdir(spoolDir(), { recursive: true });
-  const snapshot = { session: { id: "ses_z" }, messages: [{ id: "m1", role: "user", ts: 1, text: "wait" }] };
-  await writeFile(join(spoolDir(), "ses_z.000000000000001.aaaa.json"), JSON.stringify(snapshot));
-  const holder = Bun.spawn(["flock", "-x", join(scratch.dir(), "worker.lock"), "-c", "sleep 30"], { stdout: "ignore", stderr: "ignore", detached: true });
-  try {
-    await Bun.sleep(300);
-    expect(drainSpool()).toEqual({ files: 0, failed: 0 });
-    expect(await spoolFiles()).toHaveLength(1);
-  } finally {
-    process.kill(-holder.pid, "SIGKILL");
-    await holder.exited;
-  }
-  expect(drainSpool().files).toBe(1);
-});
-
-test("a lock left by a dead process does not block a worker", async () => {
-  await mkdir(spoolDir(), { recursive: true });
-  const snapshot = { session: { id: "ses_dead" }, messages: [{ id: "m2", role: "user", ts: 1, text: "after crash" }] };
-  await writeFile(join(spoolDir(), "ses_dead.000000000000001.aaaa.json"), JSON.stringify(snapshot));
-  await writeFile(join(scratch.dir(), "worker.lock"), "99999999");
-  expect(drainSpool().files).toBe(1);
-});
-
-test("leftover spool files are drained when the plugin starts", async () => {
-  launches.count = 0;
-  await mkdir(spoolDir(), { recursive: true });
-  const snapshot = { session: { id: "ses_old" }, messages: [{ id: "m_old", role: "user", ts: 1, text: "from a crash" }] };
-  await writeFile(join(spoolDir(), "ses_old.000000000000001.aaaa.json"), JSON.stringify(snapshot));
-  cleanups.push(await registerCapture(fakeContext() as any, { launch: inProcessLaunch }));
-  expect(launches.count).toBe(1);
-  const db = openDb();
-  expect((db.query("SELECT text FROM messages WHERE id='m_old'").get() as any).text).toBe("from a crash");
-  db.close();
-});
-
-test("no worker launches at startup when the spool is empty", async () => {
-  launches.count = 0;
-  cleanups.push(await registerCapture(fakeContext() as any, { launch: inProcessLaunch }));
-  expect(launches.count).toBe(0);
+  expect(await logText()).toContain("capture of ses_a failed: Error: context boom");
 });
 
 test("streams that end or fail are resubscribed and logged; unloading stops the loop", async () => {
   const ctx = fakeContext();
   ctx.streamPlan = ["end", new Error("stream boom")];
-  const stop = await registerCapture(ctx as any, { retryDelayMs: 1, launch: inProcessLaunch });
-  await ctx.emit({ type: "session.execution.succeeded", data: { sessionID: "ses_a" } });
+  const stop = await registerCapture(ctx as any, { retryDelayMs: 1 });
+  await ctx.emit(turnEnd());
   expect(ctx.subscribeCalls).toBe(3);
-  const log = await readFile(logPath(), "utf8");
+  const log = await logText();
   expect(log).toContain("event stream ended");
   expect(log).toContain("event stream failed: Error: stream boom");
   await stop();
@@ -237,47 +183,172 @@ test("streams that end or fail are resubscribed and logged; unloading stops the 
   expect(ctx.subscribeCalls).toBe(calls);
 });
 
-test("the real detached worker commits a snapshot and outlives the launcher", async () => {
+// A context whose first read pauses until `release` is called, so a test can send events while a capture runs.
+function pausedContext() {
+  const ctx = fakeContext();
+  const read = ctx.session.context;
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  const state = { reads: 0, started: Promise.withResolvers<void>() };
+  ctx.session.context = async (args: any) => {
+    state.reads++;
+    const copy = [...(await read())];
+    if (state.reads === 1) { state.started.resolve(); await gate; }
+    return copy;
+  };
+  return { ctx, state, release };
+}
+
+test("two plugin instances receiving the same event store the session once, because one holds the lock", async () => {
+  const a = pausedContext();
+  const b = fakeContext();
+  let bReads = 0;
+  const bRead = b.session.context;
+  b.session.context = async () => { bReads++; return bRead(); };
+  cleanups.push(await registerCapture(a.ctx as any), await registerCapture(b as any));
+
+  const first = a.ctx.emit(turnEnd());
+  await a.state.started.promise;
+  await b.emit(turnEnd());
+  a.release();
+  await first;
+
+  expect(bReads).toBe(0);
+  expect(rowCount()).toBe(3);
+  expect(await logText()).not.toContain("ERROR");
+});
+
+test("an event that arrives while the lock holder is already reading is not lost", async () => {
+  const a = pausedContext();
+  const b = fakeContext(a.ctx.messages);
+  cleanups.push(await registerCapture(a.ctx as any), await registerCapture(b as any));
+
+  const first = a.ctx.emit(turnEnd());
+  await a.state.started.promise;
+  // The winner has read the session; this turn finishes after that read, and its event finds the lock taken.
+  b.messages.push({ type: "user", id: "msg_late", time: { created: 6000 }, text: "last turn" });
+  await b.emit(turnEnd());
+  a.release();
+  await first;
+
+  const db = openDb();
+  expect(db.query("SELECT id FROM messages WHERE id = 'msg_late'").all()).toHaveLength(1);
+  db.close();
+});
+
+test("a burst of turn-end events for one session ends with the final state stored and no errors", async () => {
   const ctx = fakeContext();
   cleanups.push(await registerCapture(ctx as any));
-  await ctx.emit({ type: "session.execution.succeeded", data: { sessionID: "ses_real" } });
-  const deadline = Date.now() + 10_000;
-  let count = 0;
-  while (Date.now() < deadline) {
-    try {
-      const db = openDb(undefined, { readonly: true });
-      count = (db.query("SELECT COUNT(*) AS n FROM messages").get() as any).n;
-      db.close();
-    } catch { /* database not created yet */ }
-    if (count === 3 && !(await spoolFiles()).length) break;
-    await new Promise((resolve) => setTimeout(resolve, 50));
-  }
-  expect(count).toBe(3);
-  expect(await spoolFiles()).toEqual([]);
+  await Promise.all(Array.from({ length: 5 }, () => ctx.emit(turnEnd("ses_burst"))));
+  expect(await logText()).not.toContain("ERROR");
+  expect(rowCount()).toBe(3);
 });
 
-test("concurrent captures of one session in the same millisecond all reach the spool", async () => {
-  const { writeSpool } = await import("../plugins/agent-memory/capture");
-  const now = Date.now;
-  Date.now = () => 1797253940154;
-  try {
-    const snap = { sessionID: "ses_burst", messages: [] } as any;
-    const results = await Promise.allSettled(Array.from({ length: 5 }, () => writeSpool("ses_burst", snap)));
-    expect(results.filter((r) => r.status === "rejected")).toHaveLength(0);
-  } finally {
-    Date.now = now;
-  }
-});
+async function holdWriteLock(release?: { afterMs: number }) {
+  openDb().close();
+  const holder = new Database(join(dataDir(), "memory.db"));
+  holder.run("BEGIN IMMEDIATE");
+  const unlock = () => { try { holder.run("COMMIT"); } catch { /* already released */ } holder.close(); };
+  if (release) setTimeout(unlock, release.afterMs);
+  return unlock;
+}
 
-test("a burst of turn-end events for one session captures once and logs no errors", async () => {
-  launches.count = 0;
+test("a busy database makes capture give up with one logged error, and the next capture heals it", async () => {
+  const unlock = await holdWriteLock();
   const ctx = fakeContext();
-  cleanups.push(await registerCapture(ctx as any, { launch: inProcessLaunch }));
-  await Promise.all(Array.from({ length: 5 }, () => ctx.emit({ type: "session.execution.succeeded", data: { sessionID: "ses_burst" } })));
-  const log = await readFile(logPath(), "utf8").catch(() => "");
-  expect(log).not.toContain("ERROR");
-  expect(launches.count).toBeGreaterThanOrEqual(1);
+  cleanups.push(await registerCapture(ctx as any));
+  const started = Date.now();
+  await ctx.emit(turnEnd());
+  const elapsed = Date.now() - started;
+  unlock();
+
+  expect(elapsed).toBeLessThan(4000);
+  expect(rowCount()).toBe(0);
+  const errors = (await logText()).split("\n").filter((line) => line.includes("ERROR"));
+  expect(errors).toHaveLength(1);
+  expect(errors[0]).toContain("storing ses_a failed after 3 attempt(s)");
+
+  await ctx.emit(turnEnd());
+  expect(rowCount()).toBe(3);
+});
+
+test("a write lock that is released during the retries lets the capture succeed", async () => {
+  await holdWriteLock({ afterMs: 400 });
+  const ctx = fakeContext();
+  cleanups.push(await registerCapture(ctx as any));
+  await ctx.emit(turnEnd());
+  expect(rowCount()).toBe(3);
+  expect(await logText()).not.toContain("ERROR");
+});
+
+test("captureNow stores the newest state and waits for a capture in progress", async () => {
+  const paused = pausedContext();
+  cleanups.push(await registerCapture(paused.ctx as any));
+  const turn = paused.ctx.emit(turnEnd());
+  await paused.state.started.promise;
+  paused.ctx.messages.push({ type: "user", id: "msg_new", time: { created: 7000 }, text: "newest" });
+
+  let done = false;
+  const now = captureNow(paused.ctx as any, "ses_a").then(() => { done = true; });
+  await Bun.sleep(100);
+  expect(done).toBe(false);
+  paused.release();
+  await turn;
+  await now;
+
   const db = openDb();
-  expect((db.query("SELECT COUNT(*) c FROM messages").get() as any).c).toBe(3);
+  expect(db.query("SELECT id FROM messages WHERE id = 'msg_new'").all()).toHaveLength(1);
   db.close();
+});
+
+test("captureNow works without a registered capture and skips empty sessions", async () => {
+  await captureNow(fakeContext([]) as any, "ses_empty");
+  expect(await readdir(scratch.dir())).not.toContain("memory.db");
+  await captureNow(fakeContext() as any, "ses_a");
+  expect(rowCount()).toBe(3);
+});
+
+const legacyName = (session: string, stamp: number) => `${session}.${String(stamp).padStart(15, "0")}.aaaa.json`;
+
+test("leftover spool files are stored in order when the plugin starts, then the spool and worker lock are removed", async () => {
+  await mkdir(join(spoolDir(), "bad"), { recursive: true });
+  await writeFile(join(scratch.dir(), "worker.lock"), "");
+  const snapshot = (text: string) => ({ session: { id: "ses_old" }, messages: [{ id: "m_old", role: "user", ts: 1, text }] });
+  await writeFile(join(spoolDir(), legacyName("ses_old", 2)), JSON.stringify(snapshot("newer")));
+  await writeFile(join(spoolDir(), legacyName("ses_old", 1)), JSON.stringify(snapshot("older")));
+  cleanups.push(await registerCapture(fakeContext() as any));
+
+  const db = openDb();
+  expect((db.query("SELECT text FROM messages WHERE id='m_old'").get() as any).text).toBe("newer");
+  db.close();
+  expect(await readdir(scratch.dir())).not.toContain("spool");
+  expect(await readdir(scratch.dir())).not.toContain("worker.lock");
+});
+
+test("a corrupt leftover spool file is logged and removed without blocking the others", async () => {
+  await mkdir(spoolDir(), { recursive: true });
+  await writeFile(join(spoolDir(), legacyName("ses_y", 1)), "{not json");
+  const good = { session: { id: "ses_y" }, messages: [{ id: "m1", role: "user", ts: 1, text: "fine" }] };
+  await writeFile(join(spoolDir(), legacyName("ses_y", 2)), JSON.stringify(good));
+  cleanups.push(await registerCapture(fakeContext() as any));
+
+  expect(rowCount()).toBe(1);
+  expect(await logText()).toContain("removed corrupt spool file ses_y.000000000000001.aaaa.json");
+  expect(await readdir(scratch.dir())).not.toContain("spool");
+});
+
+test("a leftover spool file that cannot be stored stays for the next start", async () => {
+  await mkdir(spoolDir(), { recursive: true });
+  const snapshot = { session: { id: "ses_x" }, messages: [{ id: "m1", role: "user", ts: 1, text: "retry me" }] };
+  await writeFile(join(spoolDir(), legacyName("ses_x", 1)), JSON.stringify(snapshot));
+  // A directory where the database file should be makes every open fail.
+  await mkdir(join(scratch.dir(), "memory.db"));
+  const stop = await registerCapture(fakeContext() as any);
+  expect(await readdir(spoolDir())).toHaveLength(1);
+  await stop();
+
+  await (await import("node:fs/promises")).rm(join(scratch.dir(), "memory.db"), { recursive: true });
+  cleanups.push(await registerCapture(fakeContext() as any));
+  expect(rowCount()).toBe(1);
+  expect(await readdir(scratch.dir())).not.toContain("spool");
 });

@@ -6,7 +6,7 @@ import { dirname, join, resolve } from "node:path";
 import { backfillFromOpencode, backfillFromPalace, defaultOpencodeDb, defaultPalaceDb } from "./backfill";
 import { openDb, reindex, schemaVersion, SCHEMA_VERSION } from "./db";
 import { dbPath } from "./paths";
-import { context, getMessage, listSessions, parseTime, search, spoolBacklog, status } from "./search";
+import { context, getMessage, listSessions, parseTime, search, status } from "./search";
 import { lastError } from "./log";
 import { latencyStats, recentRuns } from "./injection";
 import { distillSession, type SessionResult } from "./distill";
@@ -288,8 +288,6 @@ function doctor(path: string, json: boolean) {
     db.close();
   }
   ops?.close();
-  const backlog = spoolBacklog();
-  checks.push({ name: "spool backlog", ok: backlog === 0, detail: String(backlog) });
   const error = lastError();
   checks.push({ name: "last logged error", ok: !error, detail: error ?? "none" });
   if (json) console.log(JSON.stringify(checks, null, 2));

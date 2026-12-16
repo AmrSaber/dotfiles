@@ -156,7 +156,7 @@ function definitions(): Array<{
     },
     {
       name: "memory_status",
-      description: "Show memory health: stored session and message counts, date range, database size, last capture time, spool backlog, the last error, recall health (latency, last injections), and distiller health (backlog, failed sessions, facts written, last errors). Use it when searches look stale or empty.",
+      description: "Show memory health: stored session and message counts, date range, database size, last capture time, the last error, recall health (latency, last injections), and distiller health (backlog, failed sessions, facts written, last errors). Use it when searches look stale or empty.",
       input: { type: "object", properties: {}, additionalProperties: false },
       run: () => withDb((db) => {
         const ops = opsReader();
@@ -164,7 +164,7 @@ function definitions(): Array<{
         const lines = [
           `schema v${s.schemaVersion}, ${s.sessions} sessions, ${s.messages} messages, ${(s.dbBytes / 1_048_576).toFixed(1)} MiB`,
           `range: ${s.firstMessageTs ? date(s.firstMessageTs) : "-"} to ${s.lastMessageTs ? date(s.lastMessageTs) : "-"}`,
-          `last capture: ${s.lastCaptureAt ?? "never"}, spool backlog: ${s.spoolBacklog}`,
+          `last capture: ${s.lastCaptureAt ?? "never"}`,
           `last error: ${s.lastError ?? "none"}`,
           ...recallStatusLines(ops),
           ...distillStatusLines(db, ops),
