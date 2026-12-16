@@ -32,7 +32,7 @@ export interface Hit {
   snippet: string;
   score: number;
   // Set for a fact hit; messageId is then `fact:<path>#<heading>`.
-  fact?: { path: string; heading: string };
+  fact?: { path: string; heading: string; terms: string[] };
   // Set for a hit from the episodes index; messageId is then `episode:<id>`.
   episode?: { id: number; title: string; messageIds: string[] };
 }

@@ -14,7 +14,7 @@ export interface StoredHit {
   ts: number;
   title: string;
   snippet: string;
-  fact?: { path: string; heading: string };
+  fact?: { path: string; heading: string; terms: string[] };
   episode?: { id: number; title: string; messageIds: string[] };
 }
 
@@ -49,20 +49,34 @@ export function toStored(hit: Hit): StoredHit {
   };
 }
 
+// A fact hit with the whole text of its file, read when the injection is built.
+export interface FactFile extends StoredHit {
+  fact: { path: string; heading: string; terms: string[] };
+  content: string;
+}
+
 export interface Injection {
-  facts: StoredHit[];
+  facts: FactFile[];
   episodes: StoredHit[];
 }
 
-// Facts are pointers: the agent opens the file. Episodes carry the ids of their source messages for memory_context and memory_get.
+const FACTS_INTRO =
+  "The fact files below are whole files, recalled because they matched the current conversation. The content is a copy: the file is the source of truth.";
+
+// The text of a fact file as injected. The ledger hashes it, so it must be exactly what the message holds.
+export function factBody(text: string): string {
+  return neutralize(text.trim());
+}
+
+// Facts are whole files, each between a header line and a closing line. Episodes carry the ids of their source messages for memory_context and memory_get.
 export function renderInjection(injection: Injection, factsRoot: string): { text: string; description: string } {
   const lines = [`<recalled-memory note="${NOTE}">`];
-  if (injection.facts.length) {
-    lines.push("Relevant facts (read the file for details):");
-    for (const hit of injection.facts) {
-      const heading = hit.fact?.heading ? ` › ${oneLine(hit.fact.heading)}` : "";
-      lines.push(`- ${join(factsRoot, hit.fact?.path ?? "")}${heading}: ${neutralize(hit.snippet)} ${idTag(hit.messageId)}`);
-    }
+  if (injection.facts.length) lines.push(FACTS_INTRO);
+  for (const hit of injection.facts) {
+    const path = join(factsRoot, hit.fact.path);
+    const section = hit.fact.heading ? `; best section: ${oneLine(hit.fact.heading)}` : "";
+    const header = `Fact file: ${path} (matched: ${hit.fact.terms.join(", ")}${section}; saved ${isoDay(hit.ts)})`;
+    lines.push(`${neutralize(header.replace(/\s+/g, " "))}  ${idTag(hit.messageId)}`, hit.content, `End of fact file: ${neutralize(path.replace(/\s+/g, " "))}`);
   }
   for (const hit of injection.episodes) {
     const label = `episode [${isoDay(hit.ts)}] "${oneLine(hit.episode!.title)}" (${oneLine(hit.title)}, messageIds=${hit.episode!.messageIds.slice(0, 3).join(",")}, sessionId=${hit.sessionId})`;
@@ -71,11 +85,12 @@ export function renderInjection(injection: Injection, factsRoot: string): { text
   if (injection.episodes.length) lines.push("Use memory_context/memory_get with a messageId for detail.");
   lines.push("</recalled-memory>");
   const count = (n: number, noun: string) => (n ? [`${n} ${noun}${n === 1 ? "" : "s"}`] : []);
-  const description = `Recall: ${[...count(injection.facts.length, "fact"), ...count(injection.episodes.length, "episode")].join(", ")}`;
+  const description = `Recall: ${[...count(injection.facts.length, "fact file"), ...count(injection.episodes.length, "episode")].join(", ")}`;
   return { text: lines.join("\n"), description };
 }
 
 // Every item ends its first line with its ledger id as a JSON string, so a compaction can tell which items are still in the history.
+// The parser counts any line that ends with a tag: neutralize makes that impossible for text inside a fact file or an episode.
 const idTag = (id: string) => `[id: ${JSON.stringify(id)}]`;
 
 // The ledger ids of the items in a rendered injection; a text that is not an injection (or was summarised) has none.
@@ -93,7 +108,7 @@ export function injectionId(sessionId: string, epoch: number, ids: string[]): st
   return `msg_${sha([sessionId, epoch, ...[...ids].sort()].join("\0")).slice(0, 26)}`;
 }
 
-// Stored text must not close or fake the wrapper tag.
+// Stored text must not close or fake the wrapper tag, or fake an id tag.
 function neutralize(text: string): string {
   return text.replace(/<\/?recalled-memory/gi, "[recalled-memory").replaceAll("[id:", "[id;");
 }

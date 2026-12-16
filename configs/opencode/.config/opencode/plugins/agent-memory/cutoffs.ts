@@ -1,7 +1,7 @@
 import { EPISODE_BOOST } from "./episodes";
-import type { FactHit } from "./facts";
+import { sha, type FactHit } from "./facts";
 import type { LedgerEntry } from "./haiku";
-import { toStored, type StoredHit } from "./injection";
+import { toStored, type FactFile, type StoredHit } from "./injection";
 import type { Hit } from "./search";
 
 // How the cutoffs were calibrated: 136 real prompts, Haiku's query terms (6 per prompt for 127 of them), candidates
@@ -33,44 +33,49 @@ export interface Pool {
 
 export interface Selection {
   episodes: StoredHit[];
-  facts: StoredHit[];
+  facts: FactFile[];
   // Candidates before and after the ledger, for the log.
   fetched: { episodes: number; facts: number };
   fresh: { episodes: number; facts: number };
 }
 
+// Returns the text of a fact file as it will be injected, or undefined when it cannot be read.
+export type FactReader = (path: string) => string | undefined;
+
 const FACT_SNIPPET_CHARS = 160;
+const FACT_HASH_CHARS = 12;
 
 // Each kind is judged on its own. The ledger comes first, so a hit the session already holds never takes a cap slot. Similar hits are not merged: overlapping episodes or facts are acceptable.
-export function selectInjection(pool: Pool, ledger: LedgerEntry[], termCount: number, cutoffs: Cutoffs = RECALL_CUTOFFS): Selection {
+export function selectInjection(pool: Pool, ledger: LedgerEntry[], termCount: number, read: FactReader, cutoffs: Cutoffs = RECALL_CUTOFFS): Selection {
   const held = new Set(ledger.map((entry) => entry.id));
   const isNew = (hit: { messageId: string }) => !held.has(hit.messageId);
 
   const episodes = pool.episodes.filter(isNew).sort((a, b) => a.score - b.score);
-  const facts = factHits(pool.facts).filter(isNew);
+  const facts = factFiles(pool.facts, read).filter(isNew);
 
   const episodeLimit = -cutoffs.episodes.perTermBm25 * termCount;
   return {
     // searchEpisodes boosts the score, and the calibration used the raw one.
     episodes: episodes.filter((hit) => hit.score / EPISODE_BOOST <= episodeLimit).slice(0, cutoffs.episodes.max).map(toStored),
-    facts: facts.filter((hit) => (hit.matched ?? 0) >= cutoffs.facts.minTerms).slice(0, cutoffs.facts.max).map(toStored),
+    facts: facts.filter((hit) => hit.matched >= cutoffs.facts.minTerms).slice(0, cutoffs.facts.max),
     fetched: { episodes: pool.episodes.length, facts: pool.facts.length },
     fresh: { episodes: episodes.length, facts: facts.length },
   };
 }
 
-// A fact is identified by its file path: once a file is in the session, the agent opens it to read the rest, so no other
-// paragraph of it is injected. Only the best chunk of a file counts, and its heading tells the agent where to look.
+// A fact is identified by its file path and a hash of the text that is injected, so a changed file counts as new and an
+// unchanged one is injected once. Paragraphs of one file collapse into one entry: the best chunk stands for the file,
+// and its heading and matched terms go into the file's header. A file that cannot be read is left out.
 // Input comes best first.
-function factHits(hits: FactHit[]): Array<Hit & { matched: number }> {
-  const best = new Map<string, Hit & { matched: number }>();
-  for (const hit of hits) {
-    const id = `fact:${hit.path}`;
-    if (best.has(id)) continue;
-    best.set(id, {
-      messageId: id, sessionId: "", sessionTitle: hit.heading || hit.path, ts: hit.mtime, role: "fact",
-      snippet: hit.snippet.slice(0, FACT_SNIPPET_CHARS), score: -hit.score, matched: hit.matched, fact: { path: hit.path, heading: hit.heading },
-    });
-  }
-  return [...best.values()];
+function factFiles(hits: FactHit[], read: FactReader): Array<FactFile & { matched: number }> {
+  const best = new Map<string, FactHit>();
+  for (const hit of hits) if (!best.has(hit.path)) best.set(hit.path, hit);
+  return [...best.values()].flatMap((hit) => {
+    const content = read(hit.path);
+    if (content === undefined) return [];
+    return [{
+      messageId: `fact:${hit.path}@${sha(content).slice(0, FACT_HASH_CHARS)}`, sessionId: "", ts: hit.mtime, title: hit.heading || hit.path,
+      snippet: hit.snippet.slice(0, FACT_SNIPPET_CHARS), fact: { path: hit.path, heading: hit.heading, terms: hit.matchedTerms }, content, matched: hit.matched,
+    }];
+  });
 }

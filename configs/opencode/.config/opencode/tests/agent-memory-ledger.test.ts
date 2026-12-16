@@ -9,7 +9,7 @@ const hit = (id: string, over: Partial<StoredHit> = {}): StoredHit => ({ message
 
 test("injected hits are stored per session with what the query prompt needs, and a repeat adds nothing", () => {
   const db = openDb();
-  recordInjection(db, "s", 0, [hit("m1"), hit("fact:a.md", { fact: { path: "a.md", heading: "H" } }), hit("episode:3", { episode: { id: 3, title: "Ep", messageIds: ["m"] } })], 10);
+  recordInjection(db, "s", 0, [hit("m1"), hit("fact:a.md", { fact: { path: "a.md", heading: "H", terms: ["x", "y"] } }), hit("episode:3", { episode: { id: 3, title: "Ep", messageIds: ["m"] } })], 10);
   recordInjection(db, "s", 0, [hit("m1")], 20);
   recordInjection(db, "other", 0, [hit("m9")], 30);
   expect(ledgerEntries(db, "s")).toEqual([
