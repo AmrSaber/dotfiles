@@ -513,7 +513,7 @@ test("recall finds episodes through Haiku's terms and lists them before messages
     experimental: { generate: { text: async () => ({ text: '{"skip":false,"fts":["gerrit","ssh","29418"]}' }) } },
   };
   // The test index is tiny, so no score reaches the calibrated cutoffs.
-  cleanups.push(await registerRecall(ctx, { prefetchDelayMs: 1e9, cutoffs: { poolPerKind: 25, facts: { minTerms: 2, max: 4 }, episodes: { perTermBm25: 0, max: 5 }, messages: { perTermBm25: 0, maxRank: 3, perSessionCap: 2 } } }));
+  cleanups.push(await registerRecall(ctx, { cutoffs: { poolPerKind: 25, facts: { minTerms: 2, max: 4 }, episodes: { perTermBm25: 0, max: 5 }, messages: { perTermBm25: 0, maxRank: 3, perSessionCap: 2 } } }));
   hooks.get("prompt")!({ sessionID: "current", messageID: "msg_now", prompt: { text: "why is the gerrit ssh port blocked again?" }, delivery: "steer" });
   await waitFor(() => sent.length > 0);
   const text = sent[0].text as string;
@@ -536,7 +536,7 @@ test("the one-time distiller warning reaches the recall context hook", async () 
     command: { transform: async (cb: any) => { cb({ add() {} }); return { dispose: async () => {} }; } },
     event: eventsContext().ctx.event,
   };
-  cleanups.push(await registerRecall(ctx, { prefetchDelayMs: 1e9 }));
+  cleanups.push(await registerRecall(ctx));
   const first: any = { sessionID: "x", system: [] };
   hooks.get("context")!(first);
   expect(first.system.map((p: any) => p.text).join("\n")).toContain("distillation keeps failing");

@@ -606,7 +606,7 @@ test("/memory distill replies at once, runs now without the debounce, and posts 
     actions(replace(2, "mcp-gateway-inject writes the servers list into the prompt, sorted by name, so the prompt cache hits.")),
     actions(finish([episode("Gateway fix", ["msg_sa1"])])),
   ]);
-  cleanups.push(await registerRecall(ctx, { prefetchDelayMs: 1e9 }));
+  cleanups.push(await registerRecall(ctx));
   await command("sa");
   expect(said).toEqual(["Distilling..."]);
   await waitFor(() => said.length === 2);
@@ -624,7 +624,7 @@ test("/memory distill honours the opt-out and does not run for an opted-out sess
   writeFlag(db, "sa", false);
   db.close();
   const { ctx, said, calls, command } = recallContext([actions(finish())]);
-  cleanups.push(await registerRecall(ctx, { prefetchDelayMs: 1e9 }));
+  cleanups.push(await registerRecall(ctx));
   await command("sa");
   await Bun.sleep(50);
   expect(said).toEqual(["Distillation is off for this session. Turn it on with `/memory on`."]);
@@ -635,7 +635,7 @@ test("/memory distill honours the opt-out and does not run for an opted-out sess
 test("/memory distill while the session is already being distilled says so and adds no run", async () => {
   seedFix();
   const { ctx, said, calls, command } = recallContext([actions(finish())]);
-  cleanups.push(await registerRecall(ctx, { prefetchDelayMs: 1e9 }));
+  cleanups.push(await registerRecall(ctx));
   const { tryLock } = await import("../plugins/agent-memory/lock");
   const release = tryLock(join(scratch.dir(), "locks", "distill-sa.lock"))!;
   await command("sa");
@@ -648,7 +648,7 @@ test("/memory distill while the session is already being distilled says so and a
 test("/memory distill with fewer than two new messages says there is nothing to do, and /memory on|off|status are unchanged", async () => {
   seed("sa", 1);
   const { ctx, said, command } = recallContext([actions(finish())]);
-  cleanups.push(await registerRecall(ctx, { prefetchDelayMs: 1e9 }));
+  cleanups.push(await registerRecall(ctx));
   await command("sa");
   await waitFor(() => said.length === 2);
   expect(said[1]).toBe("Nothing new to distill: fewer than 2 new messages.");

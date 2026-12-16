@@ -23,7 +23,6 @@ export interface RecallOptions {
   // Tests inject a fake clock and shorter delays.
   now?: () => number;
   retryDelayMs?: number;
-  prefetchDelayMs?: number;
   timeoutMs?: number;
   // Tests use looser cutoffs, because bm25 on a tiny index never reaches the calibrated ones.
   cutoffs?: Cutoffs;
@@ -46,7 +45,7 @@ const limitMs = () => Number(process.env.AGENT_MEMORY_LIMIT_MS) || 10000;
 const FAILURES_BEFORE_WARNING = 3;
 const CLI_PATH = join(dirname(fileURLToPath(import.meta.url)), "cli.ts");
 
-type Trigger = "prompt" | "turn_end";
+type Trigger = "prompt";
 type SystemParts = Array<{ type: "text"; text: string }>;
 
 interface Job {
@@ -80,7 +79,6 @@ interface SessionState {
   parentFlag?: boolean;
   parentId?: string | null;
   parentReady: Promise<void>;
-  prefetchTimer?: ReturnType<typeof setTimeout>;
 }
 
 // What a pipeline run reports; the wrapper adds identity and timing.
@@ -88,7 +86,6 @@ type Outcome = Partial<RunRecord> & { failure?: string; deferredMs?: number };
 
 export async function registerRecall(ctx: Plugin.Context, options: RecallOptions = {}): Promise<() => Promise<void>> {
   const now = options.now ?? Date.now;
-  const prefetchDelayMs = options.prefetchDelayMs ?? 300;
   const timeoutMs = options.timeoutMs ?? 15_000;
   const cutoffs = options.cutoffs ?? RECALL_CUTOFFS;
   const deferLimitMs = options.deferLimitMs ?? 60_000;
@@ -129,7 +126,6 @@ export async function registerRecall(ctx: Plugin.Context, options: RecallOptions
     lifetime.abort();
     for (const state of states.values()) {
       state.job?.controller.abort();
-      clearTimeout(state.prefetchTimer);
     }
     await Promise.allSettled([promptHook.dispose(), contextHook.dispose(), compactionHook.dispose(), commands.dispose()]);
     await events;
@@ -155,17 +151,9 @@ export async function registerRecall(ctx: Plugin.Context, options: RecallOptions
     else {
       state.running = false;
       state.tools = 0;
-      onTurnEnd(type, state, sessionID);
+      state.turnEnds++;
     }
     for (const wake of state.waiters.splice(0)) wake();
-  }
-
-  // Trigger B: a turn ended.
-  function onTurnEnd(type: TurnEndType, state: SessionState, sessionID: string) {
-    state.turnEnds++;
-    if (type !== "session.execution.succeeded" || isDisabled(process.env.AGENT_MEMORY_RECALL)) return;
-    clearTimeout(state.prefetchTimer);
-    state.prefetchTimer = setTimeout(() => start(sessionID, state, { kind: "turn_end", messageId: "" }), prefetchDelayMs);
   }
 
   function start(sessionID: string, state: SessionState, init: { kind: Trigger; messageId: string; text?: string }) {
@@ -210,19 +198,14 @@ export async function registerRecall(ctx: Plugin.Context, options: RecallOptions
       if (reason) return { skippedReason: reason };
     }
 
-    const { recent, lastUser, lastId } = await historyFor(sessionID, state, job);
-    if (job.kind === "turn_end") {
-      job.messageId = lastId ?? "";
-      const reason = gateReason(lastUser ?? "");
-      if (reason) return { messageId: job.messageId, skippedReason: reason };
-    }
-    const message = job.kind === "prompt" ? stripSlackPrefix(job.text ?? "") : "";
+    const recent = await historyFor(sessionID, state, job);
+    const message = stripSlackPrefix(job.text ?? "");
 
     void clearLegacyEntry(sessionID, state);
     const ledger = ledgerFor(sessionID, state);
     const haikuStart = now();
     const signal = AbortSignal.any([job.controller.signal, AbortSignal.timeout(timeoutMs)]);
-    const reply = await generateText(ctx, resolveFastModel(), buildPrompt(recent, message, ledger.map(forPrompt), job.kind === "turn_end"), signal);
+    const reply = await generateText(ctx, resolveFastModel(), buildPrompt(recent, message, ledger.map(forPrompt)), signal);
     const haikuMs = now() - haikuStart;
     const query = parseRecallJson(reply);
     if (!query) throw new Error(`unparseable recall reply: ${reply.slice(0, 80)}`);
@@ -334,16 +317,14 @@ export async function registerRecall(ctx: Plugin.Context, options: RecallOptions
 
   // The recent conversation for the prompt: cached after the first fetch, so later prompts cost no API call.
   async function historyFor(sessionID: string, state: SessionState, job: Job) {
-    if (job.kind === "prompt" && state.recent) {
+    if (state.recent) {
       const recent = state.recent.slice(-3);
       state.recent = [...state.recent, { role: "user", text: job.text ?? "" }].slice(-6);
-      return { recent, lastUser: job.text, lastId: job.messageId };
+      return recent;
     }
     const messages = await fetchMessages(sessionID, job.messageId);
-    const lastUser = [...messages].reverse().find((m) => m.role === "user")?.text;
-    state.recent = messages.slice(-5);
-    if (job.kind === "prompt") state.recent.push({ role: "user", text: job.text ?? "" });
-    return { recent: messages.slice(-3), lastUser: job.kind === "prompt" ? job.text : lastUser, lastId: messages.at(-1)?.id };
+    state.recent = [...messages.slice(-5), { role: "user", text: job.text ?? "" }];
+    return messages.slice(-3);
   }
 
   async function fetchMessages(sessionID: string, excludeId: string) {

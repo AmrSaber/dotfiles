@@ -80,7 +80,6 @@ test("the query prompt asks for what is missing and lists the ledger: id, date, 
   expect(prompt).toContain("New user message:\nnew question here");
   expect(buildPrompt([], "x", [])).not.toContain("ALREADY FETCHED");
   expect(buildPrompt([], "hello there world")).toContain('"skip"');
-  expect(buildPrompt([], "", [], true)).toContain("next message is unknown");
   const many = Array.from({ length: 30 }, (_, i) => ({ ...entry, id: `id${i}` }));
   expect(buildPrompt([], "x", many)).not.toContain("id9 ");
   expect(buildPrompt([], "x", many)).toContain("id29");
@@ -272,7 +271,7 @@ function fakeContext(options: { parentID?: string; sessions?: Record<string, { p
 }
 
 async function start(ctx: any, options: any = {}) {
-  cleanups.push(await registerRecall(ctx, { now: () => ctx.clock.t, prefetchDelayMs: 5, ...options }));
+  cleanups.push(await registerRecall(ctx, { now: () => ctx.clock.t, ...options }));
 }
 
 async function waitFor(check: () => boolean, ms = 2000) {
@@ -284,7 +283,7 @@ async function waitFor(check: () => boolean, ms = 2000) {
 }
 
 async function start(ctx: any, options: any = {}) {
-  cleanups.push(await registerRecall(ctx, { now: () => ctx.clock.t, prefetchDelayMs: 5, cutoffs: LOOSE, ...options }));
+  cleanups.push(await registerRecall(ctx, { now: () => ctx.clock.t, cutoffs: LOOSE, ...options }));
 }
 
 // bm25 on a tiny test index never reaches the calibrated cutoffs, so most tests accept any score and keep the rank and count caps.
@@ -625,7 +624,7 @@ test("a message that waited is sent when the turn ends, to wait in the inbox for
   seedPast();
   const ctx = fakeContext();
   ctx.replies.push({ ...gerritReply, hold: 40 });
-  await start(ctx, { prefetchDelayMs: 1e9 });
+  await start(ctx, {});
   ctx.prompt("ses_now", "m1", "why is the gerrit ssh port blocked again?");
   await started(ctx);
   await new Promise((r) => setTimeout(r, 120));
@@ -660,7 +659,7 @@ test("a newer prompt drops a message that still waits", async () => {
   seedPast();
   const ctx = fakeContext();
   ctx.replies.push({ ...gerritReply, hold: 40 }, { ...forageReply, hold: 40 });
-  await start(ctx, { prefetchDelayMs: 1e9 });
+  await start(ctx, {});
   ctx.prompt("ses_now", "m1", "why is the gerrit ssh port blocked again?");
   await started(ctx);
   await new Promise((r) => setTimeout(r, 120));
@@ -674,30 +673,24 @@ test("a newer prompt drops a message that still waits", async () => {
   expect(workerRows()[0].skipped_reason).toBe("superseded");
 });
 
-test("turn end prefetches for the next turn from the last exchange and never aborts a landed message", async () => {
+test("a turn end starts no recall run of its own", async () => {
   seedPast();
   const ctx = fakeContext();
-  ctx.messages = [
-    { type: "user", id: "u1", text: "why is the gerrit ssh port blocked again?" },
-    { type: "assistant", id: "a1", content: [{ type: "text", text: "Because the firewall drops 29418." }] },
-  ];
-  ctx.replies.push({ text: '{"skip":true,"fts":[]}' }, gerritReply);
+  ctx.replies.push(gerritReply);
   await start(ctx);
   ctx.prompt("ses_now", "u1", "why is the gerrit ssh port blocked again?");
   await waitRows(1);
   await turnEnd(ctx);
-  await waitRows(2);
-  await waitFor(() => ctx.synthetic.length === 1);
-  expect(workerRows()[1]).toMatchObject({ trigger: "turn_end", message_id: "a1" });
-  expect(ctx.prompts[1]).toContain("next message is unknown");
-  expect(ctx.prompts[1]).toContain("Because the firewall drops 29418");
+  await new Promise((resolve) => setTimeout(resolve, 150));
+  expect(workerRows()).toHaveLength(1);
+  expect(ctx.generateCalls).toBe(1);
 });
 
 test("landed_before_turn_end is false when the turn ended before the message landed", async () => {
   seedPast();
   const ctx = fakeContext();
   ctx.replies.push({ ...gerritReply, hold: 60 });
-  await start(ctx, { prefetchDelayMs: 1e9 });
+  await start(ctx, {});
   ctx.prompt("ses_now", "m1", "why is the gerrit ssh port blocked again?");
   await waitFor(() => ctx.generateCalls === 1);
   await turnEnd(ctx, "session.execution.failed");

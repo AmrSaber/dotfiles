@@ -26,7 +26,7 @@ agent-memory stores every user and assistant message in one SQLite database and 
 | `plugins/agent-memory/text.ts` | Redact secrets, expand identifiers, summarize tool input. |
 | `plugins/agent-memory/search.ts` | Search, context, get, list sessions, status. |
 | `plugins/agent-memory/tools.ts` | Register the `memory_*` tools. |
-| `plugins/agent-memory/recall.ts` | Recall worker: `prompt`, `context` and `compaction` hooks, turn-end prefetch, delivery timing, `/memory` command, latency and failure warnings. |
+| `plugins/agent-memory/recall.ts` | Recall worker: `prompt`, `context` and `compaction` hooks, delivery timing, `/memory` command, latency and failure warnings. |
 | `plugins/agent-memory/gate.ts` | Cheap checks that skip recall, and keyword extraction for the distiller's search. |
 | `plugins/agent-memory/haiku.ts` | Build the recall prompt, parse the JSON reply, call `generate.text`. |
 | `plugins/agent-memory/cutoffs.ts` | `RECALL_CUTOFFS` and `selectInjection`: the ledger filter and the per-kind cutoffs. |
@@ -150,7 +150,7 @@ Results are text, capped at about 12,000 characters, and start with a notice tha
 
 The recall worker runs inside the OpenCode server and never blocks a turn. It adds findings to the session history as a synthetic message, so they stay with the session and the prompt cache stays valid.
 
-1. The `prompt` hook starts a background run and returns at once. A turn-end event (`succeeded`) starts a prefetch run from the last exchange. A newer run for the same session aborts the older one, and a result for a superseded message is dropped.
+1. The `prompt` hook starts a background run and returns at once. A turn end starts no run of its own. A newer run for the same session aborts the older one, and a result for a superseded message is dropped.
 2. A cheap gate skips the run (no model call) for empty or very short text, plain acknowledgements (list in `gate.ts`), `[slack-bridge`, `[slack-recover` and `<recalled-memory` messages, and subagent prompts that start with "You are a subagent".
 3. The worker asks the fast model what ADDITIONAL information the agent needs, given the recent conversation and the ledger (what the session already holds: id, date, kind, title, short snippet). The reply is JSON: `skip` and up to 6 `fts` terms for what is still missing.
 4. The code fetches up to 25 candidates per kind: messages from other sessions (OR mode, 2 per session, only older than now), episodes, and facts. It drops what the ledger holds (same id, or near-identical text) and applies the cutoffs below. Each kind is judged on its own, so an injection might hold only facts, or facts and episodes. If nothing passes, nothing is injected.
@@ -178,7 +178,7 @@ The `context` hook also adds a static `## Agent memory` instruction section to t
 
 **Latency policy.** `total_ms` runs from the trigger to the message being ready, without the time it waited for a safe moment. From 1,000 to 2,000 ms, the next model call gets a `<memory-warning>` telling the agent to mention the slowness once. Above 2,000 ms the warning is stronger. Each severity shows once per session. Three failures in a row (model error, unparseable reply, failed send) stage a one-time warning that names `agent-memory.log` and `cli.ts doctor`. The worker itself times out after 15 s.
 
-**`injection_log`** (in `ops.db`). Every worker run writes one row: trigger (`prompt`, `turn_end`, or `compaction` for a ledger reset), timings (`haiku_ms`, `search_ms`, `total_ms`), `skipped_reason` (`haiku_skip`, `no_hits`, `already_shown`, `below_cutoff`, `superseded`, and the gate reasons), `query_json` (terms, `fetched`, `fresh` after the ledger, `passed` per kind, `ledgerSize`, `deferredMs`, `delivery`), `hit_ids_json` and `hits_json` (what was injected; the ledger is rebuilt from these rows), `injected_chars`, `landed_before_turn_end`, and `error`. The `kept_ids_json` and `new_ids_json` columns of older rows are unused. `memory_status` and `cli.ts injections` summarize it.
+**`injection_log`** (in `ops.db`). Every worker run writes one row: trigger (`prompt`, or `compaction` for a ledger reset; older rows can also hold `turn_end`), timings (`haiku_ms`, `search_ms`, `total_ms`), `skipped_reason` (`haiku_skip`, `no_hits`, `already_shown`, `below_cutoff`, `superseded`, and the gate reasons), `query_json` (terms, `fetched`, `fresh` after the ledger, `passed` per kind, `ledgerSize`, `deferredMs`, `delivery`), `hit_ids_json` and `hits_json` (what was injected; the ledger is rebuilt from these rows), `injected_chars`, `landed_before_turn_end`, and `error`. The `kept_ids_json` and `new_ids_json` columns of older rows are unused. `memory_status` and `cli.ts injections` summarize it.
 
 ### Two databases
 

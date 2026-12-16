@@ -36,19 +36,15 @@ const MESSAGE_CHARS = 1500;
 const LEDGER_SNIPPET_CHARS = 120;
 const LEDGER_ENTRIES = 20;
 
-export function buildPrompt(history: HistoryMessage[], message: string, ledger: LedgerEntry[] = [], prefetch = false): string {
+export function buildPrompt(history: HistoryMessage[], message: string, ledger: LedgerEntry[] = []): string {
   const recent = history.map((m) => `[${m.role}] ${clip(m.text, HISTORY_CHARS)}`).join("\n");
-  const note = prefetch
-    ? "The turn above just finished and the user's next message is unknown. Write queries for the topic they will most likely continue with."
-    : "";
   const fetched = ledger.slice(-LEDGER_ENTRIES).map((entry) =>
     `- ${entry.id} [${entry.date}] ${entry.kind} "${clip(entry.title, 60)}": ${clip(entry.snippet, LEDGER_SNIPPET_CHARS)}`).join("\n");
   return [
     INSTRUCTIONS,
     ledger.length ? FETCHED_RULES.replace("{ledger}", fetched) : "",
     recent ? `Recent conversation (oldest first):\n${recent}` : "",
-    note,
-    prefetch ? "" : `New user message:\n${clip(message, MESSAGE_CHARS)}`,
+    `New user message:\n${clip(message, MESSAGE_CHARS)}`,
   ].filter(Boolean).join("\n\n");
 }
 

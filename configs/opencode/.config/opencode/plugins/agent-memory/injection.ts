@@ -23,7 +23,7 @@ export interface StoredHit {
 export interface RunRecord {
   sessionId: string;
   messageId: string | null;
-  trigger: "prompt" | "turn_end" | "compaction";
+  trigger: "prompt" | "compaction";
   startedAt: number;
   landedAt: number | null;
   haikuMs: number | null;
