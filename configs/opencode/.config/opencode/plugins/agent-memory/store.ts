@@ -42,6 +42,6 @@ function writeSnapshot(snapshot: Snapshot) {
   }
 }
 
-function isBusy(error: unknown): boolean {
+export function isBusy(error: unknown): boolean {
   return (error as { code?: string })?.code === "SQLITE_BUSY" || /database is locked/i.test(String(error));
 }

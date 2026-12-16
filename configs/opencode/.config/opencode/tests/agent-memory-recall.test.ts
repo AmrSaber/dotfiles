@@ -4,7 +4,7 @@ import { afterEach, beforeEach, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { appendLog } from "../plugins/agent-memory/log";
-import { ledgerEpoch } from "../plugins/agent-memory/ledger";
+import { ledgerEntries, ledgerEpoch } from "../plugins/agent-memory/ledger";
 import { openOpsDb } from "../plugins/agent-memory/ops-db";
 import { openDb, schemaVersion, SCHEMA_VERSION, upsertMessages } from "../plugins/agent-memory/db";
 import { cheapTerms, gateReason } from "../plugins/agent-memory/gate";
@@ -944,4 +944,23 @@ test("identical snippets from forked sessions keep only the earliest copy", () =
     hit("other", 200, "A different paragraph entirely."),
   ]);
   expect(kept.map((h) => h.messageId).sort()).toEqual(["early", "other"]);
+});
+
+test("a ledger write that meets a lock is retried, and the hits still reach the ledger", async () => {
+  seedPast();
+  const ctx = fakeContext();
+  ctx.replies.push(gerritReply);
+  await start(ctx);
+  const blocker = openDb();
+  blocker.run("BEGIN IMMEDIATE");
+  ctx.prompt("ses_now", "m1", "why is the gerrit ssh port blocked again?");
+  await waitFor(() => ctx.synthetic.length === 1);
+  await new Promise((r) => setTimeout(r, 300));
+  blocker.run("COMMIT");
+  blocker.close();
+  await waitRows(1);
+  const db = openDb();
+  expect(ledgerEntries(db, "ses_now").map((e) => e.id).sort()).toEqual(["p1", "p2"]);
+  db.close();
+  expect(diagLines().filter((line) => line.includes("ledger write failed"))).toEqual([]);
 });

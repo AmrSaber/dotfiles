@@ -17,6 +17,7 @@ import { ledgerEntries, ledgerEpoch, pruneLedger, recordInjection, resetLedger }
 import { logLine } from "./log";
 import { resolveFastModel } from "./model";
 import { search } from "./search";
+import { isBusy } from "./store";
 import { fromAssistantParts } from "./text";
 
 export interface RecallOptions {
@@ -43,6 +44,8 @@ export const AGENT_INSTRUCTIONS = [
 const slowMs = () => Number(process.env.AGENT_MEMORY_SLOW_MS) || 5000;
 const limitMs = () => Number(process.env.AGENT_MEMORY_LIMIT_MS) || 10000;
 const FAILURES_BEFORE_WARNING = 3;
+const LEDGER_ATTEMPTS = 3;
+const LEDGER_RETRY_MS = 500;
 const CLI_PATH = join(dirname(fileURLToPath(import.meta.url)), "cli.ts");
 
 type Trigger = "prompt";
@@ -240,8 +243,9 @@ export async function registerRecall(ctx: Plugin.Context, options: RecallOptions
     const ids = hits.map((hit) => hit.messageId);
     const epoch = ledgerEpoch(writer(), sessionID);
     await ctx.session.synthetic({ sessionID, text, description, delivery: "steer", resume: false, id: injectionId(sessionID, epoch, ids) });
-    holdInLedger(sessionID, epoch, hits);
-    return { ...timing, query: { ...(timing.query as object), deferredMs }, deferredMs, hitIds: ids, injectedChars: text.length, landedAt: now() };
+    const landedAt = now();
+    await holdInLedger(sessionID, epoch, hits);
+    return { ...timing, query: { ...(timing.query as object), deferredMs }, deferredMs, hitIds: ids, injectedChars: text.length, landedAt };
   }
 
   async function waitUntilSafe(state: SessionState, job: Job): Promise<boolean> {
@@ -286,12 +290,21 @@ export async function registerRecall(ctx: Plugin.Context, options: RecallOptions
     }
   }
 
-  // The message is already in the session, so a failed write only risks sending the same findings again.
-  function holdInLedger(sessionID: string, epoch: number, hits: StoredHit[]) {
-    try {
-      recordInjection(writer(), sessionID, epoch, hits, now());
-    } catch (error) {
-      logLine("ERROR", `ledger write failed: ${String(error)}`);
+  // The message is already in the session, so a write that still fails after the retries only risks sending the same findings
+  // again. A reader in another process (a backup, a CLI search) can hold memory.db for a moment, so a busy write waits.
+  async function holdInLedger(sessionID: string, epoch: number, hits: StoredHit[]) {
+    for (let attempt = 1; ; attempt++) {
+      try {
+        recordInjection(writer(), sessionID, epoch, hits, now());
+        return;
+      } catch (error) {
+        if (attempt < LEDGER_ATTEMPTS && isBusy(error)) {
+          await Bun.sleep(LEDGER_RETRY_MS);
+          continue;
+        }
+        logLine("ERROR", `ledger write failed after ${attempt} attempt(s): ${String(error)}`);
+        return;
+      }
     }
   }
 
