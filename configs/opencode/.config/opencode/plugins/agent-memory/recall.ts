@@ -12,9 +12,9 @@ import { isDisabled, subscribeEvents, type ActivityType, type TurnEndType } from
 import { readFlag, writeFlag } from "./flags";
 import { gateReason, RECALL_KEY, stripSlackPrefix } from "./gate";
 import { buildPrompt, generateText, parseRecallJson, type HistoryMessage, type LedgerEntry } from "./haiku";
-import { injectionId, insertRun, ledgerEpoch, ledgerHits, recallEnabled, renderInjection, type RunRecord, type StoredHit } from "./injection";
+import { injectionId, insertRun, recallEnabled, renderInjection, type RunRecord, type StoredHit } from "./injection";
+import { ledgerEntries, ledgerEpoch, pruneLedger, recordInjection, resetLedger } from "./ledger";
 import { logLine } from "./log";
-import { opsHandle } from "./ops-db";
 import { resolveFastModel } from "./model";
 import { search } from "./search";
 import { fromAssistantParts } from "./text";
@@ -61,10 +61,6 @@ interface SessionState {
   job?: Job;
   turnEnds: number;
   recent?: HistoryMessage[];
-  // What this process injected since the last compaction. Only used while ops.db is unavailable.
-  memoryLedger: StoredHit[];
-  // Compactions seen by this process; part of the injection id when ops.db cannot supply an epoch.
-  compactions: number;
   legacyEntryCleared: boolean;
   // From the event stream: whether a turn is running, and how many tool calls are in flight.
   running: boolean;
@@ -94,9 +90,9 @@ export async function registerRecall(ctx: Plugin.Context, options: RecallOptions
   let readHandle: Database | undefined;
   let writeHandle: Database | undefined;
 
-  // Opening the writable handle also migrates the schema, so flags and the log have their tables.
+  // Opening the writable handle also migrates the schema, so flags and the ledger have their tables.
   try {
-    writer();
+    pruneLedger(writer(), now());
   } catch (error) {
     logLine("ERROR", `recall setup: database unavailable: ${String(error)}`);
   }
@@ -163,7 +159,7 @@ export async function registerRecall(ctx: Plugin.Context, options: RecallOptions
     void run(sessionID, state, job).catch((error) => logLine("ERROR", `recall run crashed: ${String(error)}`));
   }
 
-  // Each run leaves exactly one injection_log row, whatever happens.
+  // Each run leaves exactly one log row, whatever happens.
   async function run(sessionID: string, state: SessionState, job: Job) {
     let outcome: Outcome;
     try {
@@ -176,7 +172,7 @@ export async function registerRecall(ctx: Plugin.Context, options: RecallOptions
     const record: RunRecord = {
       sessionId: sessionID, messageId: job.messageId || null, trigger: job.kind, startedAt: job.startedAt,
       landedAt: null, haikuMs: null, searchMs: null, totalMs: now() - job.startedAt, skippedReason: null,
-      query: undefined, hitIds: null, hits: null, injectedChars: 0,
+      query: undefined, hitIds: null, injectedChars: 0,
       landedBeforeTurnEnd: null, error: null, ...outcome,
     };
     if (record.landedAt !== null) {
@@ -202,10 +198,10 @@ export async function registerRecall(ctx: Plugin.Context, options: RecallOptions
     const message = stripSlackPrefix(job.text ?? "");
 
     void clearLegacyEntry(sessionID, state);
-    const ledger = ledgerFor(sessionID, state);
+    const ledger = ledgerFor(sessionID);
     const haikuStart = now();
     const signal = AbortSignal.any([job.controller.signal, AbortSignal.timeout(timeoutMs)]);
-    const reply = await generateText(ctx, resolveFastModel(), buildPrompt(recent, message, ledger.map(forPrompt)), signal);
+    const reply = await generateText(ctx, resolveFastModel(), buildPrompt(recent, message, ledger), signal);
     const haikuMs = now() - haikuStart;
     const query = parseRecallJson(reply);
     if (!query) throw new Error(`unparseable recall reply: ${reply.slice(0, 80)}`);
@@ -218,7 +214,7 @@ export async function registerRecall(ctx: Plugin.Context, options: RecallOptions
 
     const searchStart = now();
     // Read again: a run that was superseded mid-injection might have landed while Haiku was thinking.
-    const current = ledgerFor(sessionID, state);
+    const current = ledgerFor(sessionID);
     const selection = selectInjection(fetchPool(sessionID, query.fts), current, query.fts.length, cutoffs);
     const searchMs = now() - searchStart;
     const logged = { fts: query.fts, ledgerSize: current.length, fetched: selection.fetched, fresh: selection.fresh, passed: passedCounts(selection) };
@@ -242,10 +238,10 @@ export async function registerRecall(ctx: Plugin.Context, options: RecallOptions
     const deferredMs = now() - readyAt;
     const { text, description } = renderInjection(selection, factsDirectory());
     const ids = hits.map((hit) => hit.messageId);
-    const epoch = `${ledgerEpoch(opsHandle(), sessionID)}.${state.compactions}`;
+    const epoch = ledgerEpoch(writer(), sessionID);
     await ctx.session.synthetic({ sessionID, text, description, delivery: "steer", resume: false, id: injectionId(sessionID, epoch, ids) });
-    state.memoryLedger.push(...hits);
-    return { ...timing, query: { ...(timing.query as object), deferredMs }, deferredMs, hitIds: ids, hits, injectedChars: text.length, landedAt: now() };
+    holdInLedger(sessionID, epoch, hits);
+    return { ...timing, query: { ...(timing.query as object), deferredMs }, deferredMs, hitIds: ids, injectedChars: text.length, landedAt: now() };
   }
 
   async function waitUntilSafe(state: SessionState, job: Job): Promise<boolean> {
@@ -280,25 +276,28 @@ export async function registerRecall(ctx: Plugin.Context, options: RecallOptions
     }
   }
 
-  // The log is the ledger, so it survives a restart. Without ops.db this process's own memory stands in.
-  function ledgerFor(sessionID: string, state: SessionState): StoredHit[] {
-    const ops = opsHandle();
-    return ops ? ledgerHits(ops, sessionID) : state.memoryLedger;
+  // The ledger lives in memory.db, so it survives a restart. A failed read means nothing is held, which risks one repeated injection.
+  function ledgerFor(sessionID: string): LedgerEntry[] {
+    try {
+      return ledgerEntries(writer(), sessionID);
+    } catch (error) {
+      logLine("ERROR", `ledger read failed: ${String(error)}`);
+      return [];
+    }
   }
 
-  // The history is summarised, so what was injected is gone from the model's view and may be sent again.
+  // The message is already in the session, so a failed write only risks sending the same findings again.
+  function holdInLedger(sessionID: string, epoch: number, hits: StoredHit[]) {
+    try {
+      recordInjection(writer(), sessionID, epoch, hits, now());
+    } catch (error) {
+      logLine("ERROR", `ledger write failed: ${String(error)}`);
+    }
+  }
+
   function onCompaction(sessionID: string) {
     try {
-      const state = states.get(sessionID);
-      if (state) {
-        state.memoryLedger = [];
-        state.compactions++;
-      }
-      const at = now();
-      insertRun({
-        sessionId: sessionID, messageId: null, trigger: "compaction", startedAt: at, landedAt: null, haikuMs: null, searchMs: null,
-        totalMs: 0, skippedReason: "compaction_reset", query: undefined, hitIds: null, hits: null, injectedChars: 0, landedBeforeTurnEnd: null, error: null,
-      });
+      resetLedger(writer(), sessionID, now());
     } catch (error) {
       logLine("ERROR", `compaction hook failed: ${String(error)}`);
     }
@@ -392,7 +391,7 @@ export async function registerRecall(ctx: Plugin.Context, options: RecallOptions
   function stateFor(sessionID: string): SessionState {
     const known = states.get(sessionID);
     if (known) return known;
-    const state: SessionState = { turnEnds: 0, slowLevel: 0, memoryLedger: [], compactions: 0, legacyEntryCleared: false, running: false, tools: 0, waiters: [], failures: 0, failureReported: false, parentReady: Promise.resolve() };
+    const state: SessionState = { turnEnds: 0, slowLevel: 0, legacyEntryCleared: false, running: false, tools: 0, waiters: [], failures: 0, failureReported: false, parentReady: Promise.resolve() };
     states.set(sessionID, state);
     // A subagent follows its parent's flag, so look the parent up once.
     state.parentReady = Promise.resolve(ctx.session.get({ sessionID }))
@@ -467,13 +466,6 @@ export async function registerRecall(ctx: Plugin.Context, options: RecallOptions
     }
     return writeHandle;
   }
-}
-
-function forPrompt(hit: StoredHit): LedgerEntry {
-  return {
-    id: hit.messageId, date: new Date(hit.ts).toISOString().slice(0, 10), title: hit.fact?.path ?? hit.episode?.title ?? hit.title,
-    kind: hit.fact ? "fact" : hit.episode ? "episode" : "message", snippet: hit.snippet,
-  };
 }
 
 function passedCounts(selection: Selection) {

@@ -1,6 +1,7 @@
 import { afterEach, expect, test } from "bun:test";
 import { copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
+import { ledgerEntries } from "../plugins/agent-memory/ledger";
 import { openDb, schemaVersion, SCHEMA_VERSION, upsertMessages } from "../plugins/agent-memory/db";
 import { chunkMessages, distillSession, loadContext, type StoredRow } from "../plugins/agent-memory/distill";
 import { registerDistill } from "../plugins/agent-memory/distill-triggers";
@@ -520,9 +521,11 @@ test("recall finds episodes through Haiku's terms and lists them before messages
   expect(text).toContain('episode [');
   expect(text).toContain('"Gerrit SSH port blocked"');
   expect(text.indexOf("episode [")).toBeLessThan(text.indexOf("assistant in"));
-  const logged = opsQuery("SELECT hit_ids_json, hits_json FROM injection_log WHERE hits_json IS NOT NULL ORDER BY id DESC LIMIT 1")[0];
+  const logged = opsQuery("SELECT hit_ids_json FROM injection_log WHERE hit_ids_json IS NOT NULL ORDER BY id DESC LIMIT 1")[0];
   expect(JSON.parse(logged.hit_ids_json)[0]).toMatch(/^episode:\d+$/);
-  expect(JSON.parse(logged.hits_json)[0].episode.title).toBe("Gerrit SSH port blocked");
+  const held = openDb();
+  expect(ledgerEntries(held, "current")[0]).toMatchObject({ kind: "episode", title: "Gerrit SSH port blocked" });
+  held.close();
 });
 
 test("the one-time distiller warning reaches the recall context hook", async () => {

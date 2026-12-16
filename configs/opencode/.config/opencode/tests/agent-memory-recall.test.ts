@@ -4,6 +4,7 @@ import { afterEach, beforeEach, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { logPath } from "../plugins/agent-memory/paths";
+import { ledgerEpoch } from "../plugins/agent-memory/ledger";
 import { openOpsDb } from "../plugins/agent-memory/ops-db";
 import { openDb, schemaVersion, SCHEMA_VERSION, upsertMessages } from "../plugins/agent-memory/db";
 import { cheapTerms, gateReason } from "../plugins/agent-memory/gate";
@@ -100,7 +101,7 @@ test("message cutoff: 1.8 bm25 per query term and only the best 3, applied after
   expect(ids(selectInjection({ ...empty, messages: [hit("a", -10.7)] }, [], 6).messages)).toEqual([]);
   expect(ids(selectInjection({ ...empty, messages: [hit("a", -10.7)] }, [], 5).messages)).toEqual(["a"]);
   // A hit the session holds takes no rank: the fourth best moves up.
-  const held = [{ messageId: "a", sessionId: "s", ts: 0, role: "user", title: "T", snippet: "other" }];
+  const held = [{ id: "a", kind: "message" as const, date: "2026-11-01", title: "T", snippet: "other" }];
   expect(ids(selectInjection({ ...empty, messages: [...messages.slice(0, 3), hit("f", -11.5)] }, held, 6).messages)).toEqual(["b", "f", "c"]);
 });
 
@@ -118,7 +119,7 @@ test("fact floor: at least 2 distinct query terms, one pointer per file and head
   expect(ids(picked)).toEqual(["fact:a.md#Two", "fact:a.md#A", "fact:a.md#B", "fact:a.md#C"]);
   expect(picked[0].fact).toEqual({ path: "a.md", heading: "Two" });
   // The id uses the heading, so a changed chunk number still counts as shown.
-  const held = [{ messageId: "fact:a.md#Two", sessionId: "", ts: 0, role: "fact", title: "Two", snippet: "old text" }];
+  const held = [{ id: "fact:a.md#Two", kind: "fact" as const, date: "2026-11-01", title: "Two", snippet: "old text" }];
   expect(ids(selectInjection({ ...empty, facts: [factHit("Two", 2, { ord: 5 })] }, held, 6).facts)).toEqual([]);
 });
 
@@ -134,8 +135,8 @@ test("each kind is judged on its own: only facts, only episodes, or nothing at a
 
 test("the ledger drops a hit by id and by near-identical text, before any cutoff", () => {
   const held = [
-    { messageId: "same-id", sessionId: "s", ts: 0, role: "user", title: "T", snippet: "unrelated" },
-    { messageId: "other-id", sessionId: "s", ts: 0, role: "user", title: "T", snippet: "Forked copy of this text!" },
+    { id: "same-id", kind: "message" as const, date: "2026-11-01", title: "T", snippet: "unrelated" },
+    { id: "other-id", kind: "message" as const, date: "2026-11-01", title: "T", snippet: "Forked copy of this text!" },
   ];
   const messages = [hit("same-id", -20), hit("forked", -20, { snippet: "forked copy of this text" }), hit("fresh", -20)];
   const picked = selectInjection({ ...empty, messages }, held, 6);
@@ -303,8 +304,12 @@ async function waitFor(check: () => boolean, ms = 2000) {
 }
 
 const rows = () => { const db = openOpsDb(); const r = recentRuns(db, 100).reverse(); db.close(); return r; };
-// Compaction markers are not recall runs.
-const workerRows = () => rows().filter((r) => r.trigger !== "compaction");
+const workerRows = rows;
+// A fresh start for the next run: no logged runs and nothing held in the ledger.
+function forgetRuns() {
+  const ops = openOpsDb(); ops.run("DELETE FROM injection_log"); ops.close();
+  const db = openDb(); db.run("DELETE FROM ledger"); db.close();
+}
 const waitRows = (n: number) => waitFor(() => workerRows().length >= n);
 
 function seedPast() {
@@ -513,7 +518,7 @@ test("the ledger keeps a hit from being sent twice, and the query prompt lists w
   expect(JSON.parse(workerRows()[2].query_json!).ledgerSize).toBe(2);
 });
 
-test("the ledger survives a restart because it lives in ops.db", async () => {
+test("the ledger survives a restart because it lives in memory.db", async () => {
   seedPast();
   const first = fakeContext();
   first.replies.push(gerritReply);
@@ -544,7 +549,7 @@ test("compaction resets the ledger, so the same findings can come back with a ne
   await waitRows(1);
 
   await ctx.compact("ses_now");
-  expect(rows().some((r) => r.trigger === "compaction" && r.session_id === "ses_now")).toBe(true);
+  { const db = openDb(); expect(ledgerEpoch(db, "ses_now")).toBe(1); db.close(); }
   ctx.prompt("ses_now", "m2", "why is the gerrit ssh port blocked again? after the compaction");
   await waitFor(() => ctx.synthetic.length === 2);
   expect(textIds(ctx.synthetic[1]).sort()).toEqual(["p1", "p2"]);
@@ -711,7 +716,7 @@ test("latency policy: under 1 s no warning, 1-2 s a mild one, over 2 s a stronge
   const fast = await run(300);
   expect(fast.context("ses_now").some((t: string) => t.startsWith("<memory-warning>"))).toBe(false);
   await cleanups.pop()!();
-  { const ops = openOpsDb(); ops.run("DELETE FROM injection_log"); ops.close(); }
+  forgetRuns();
 
   const slow = await run(1500);
   const slowParts = slow.context("ses_now");
@@ -719,7 +724,7 @@ test("latency policy: under 1 s no warning, 1-2 s a mild one, over 2 s a stronge
   expect(slowParts.join("\n")).toContain("above the 1000 ms target");
   expect(slow.context("ses_now").some((t: string) => t.startsWith("<memory-warning>"))).toBe(false);
   await cleanups.pop()!();
-  { const ops = openOpsDb(); ops.run("DELETE FROM injection_log"); ops.close(); }
+  forgetRuns();
 
   // A second slow run in the same session stays quiet; only a worse level warns again.
   const again = fakeContext();
@@ -738,7 +743,7 @@ test("latency policy: under 1 s no warning, 1-2 s a mild one, over 2 s a stronge
   await waitRows(3);
   expect(again.context("s2").join("\n")).toContain("over the 2000 ms limit");
   await cleanups.pop()!();
-  { const ops = openOpsDb(); ops.run("DELETE FROM injection_log"); ops.close(); }
+  forgetRuns();
 
   const over = await run(2600);
   expect(over.context("ses_now").join("\n")).toContain("over the 2000 ms limit");

@@ -1,11 +1,10 @@
 import { Database } from "bun:sqlite";
 import { existsSync, mkdirSync } from "node:fs";
-import { dirname, join } from "node:path";
-import { moveLogsToOps } from "./ops-db";
+import { dirname } from "node:path";
 import { dbPath } from "./paths";
 import { expandIdentifiers, redact, type ToolRef } from "./text";
 
-export const SCHEMA_VERSION = 7;
+export const SCHEMA_VERSION = 8;
 
 export interface SessionInput {
   id: string;
@@ -39,8 +38,6 @@ export function openDb(path = dbPath(), options: { readonly?: boolean; busyTimeo
   db.run("PRAGMA synchronous = NORMAL");
   db.run("PRAGMA foreign_keys = ON");
   migrate(db);
-  // Runs on every open until the old log tables are gone, so rows an older process still wrote there get copied.
-  moveLogsToOps(db, join(dirname(path), "ops.db"));
   return db;
 }
 
@@ -70,7 +67,7 @@ export function schemaVersion(db: Database): number {
 }
 
 function migrate(db: Database) {
-  const migrations: Array<(db: Database) => void> = [migrateV1, migrateV2, migrateV3, migrateV4, migrateV5, migrateV6, migrateV7];
+  const migrations: Array<(db: Database) => void> = [migrateV1, migrateV2, migrateV3, migrateV4, migrateV5, migrateV6, migrateV7, migrateV8];
   // An up-to-date database must not take the write lock just to open.
   if (schemaVersion(db) >= migrations.length) return;
   // IMMEDIATE so two processes opening a fresh DB cannot both create the schema.
@@ -202,9 +199,33 @@ function migrateV6(db: Database) {
   `);
 }
 
-// injection_log and distill_log live in ops.db. This step only marks the version: moveLogsToOps copies and drops
-// the old tables on open, because it must also handle old tables that reappear while an older process runs.
+// The run logs live in ops.db. This step only marks the version.
 function migrateV7(_db: Database) {}
+
+// The recall ledger: what each session already holds from recall since its last compaction, and the session's epoch.
+// The old log tables are dropped; a database that still had them loses only disposable run history.
+function migrateV8(db: Database) {
+  db.run(`
+    DROP TABLE IF EXISTS injection_log;
+    DROP TABLE IF EXISTS distill_log;
+    CREATE TABLE IF NOT EXISTS ledger (
+      session_id TEXT NOT NULL,
+      epoch INTEGER NOT NULL,
+      item_id TEXT NOT NULL,
+      kind TEXT NOT NULL,
+      date TEXT NOT NULL,
+      title TEXT NOT NULL,
+      snippet TEXT NOT NULL,
+      injected_at INTEGER NOT NULL,
+      PRIMARY KEY (session_id, item_id, epoch)
+    );
+    CREATE TABLE IF NOT EXISTS ledger_epoch (
+      session_id TEXT PRIMARY KEY,
+      epoch INTEGER NOT NULL,
+      updated_at INTEGER NOT NULL
+    );
+  `);
+}
 
 export function upsertSession(db: Database, session: SessionInput) {
   db.query(`

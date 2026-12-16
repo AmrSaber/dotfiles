@@ -173,48 +173,6 @@ export function opsReader(path = opsDbPath()): Database | undefined {
   }
 }
 
-// ---- migration from memory.db -------------------------------------------------------------------------
-
-const moveFailuresLogged = new Set<string>();
-
-// Copy the old log tables out of memory.db and drop them. Runs on every open until the old tables are gone,
-// so rows that an older process still wrote there are copied too. On any failure the old tables stay.
-export function moveLogsToOps(memory: Database, opsPath: string) {
-  const present = () => LOG_TABLES.filter((name) => !!memory.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(name));
-  if (!present().length) return;
-  try {
-    const ops = openRecovering(opsPath);
-    try {
-      // The write lock on memory.db keeps an older process from adding rows between the copy and the drop.
-      memory.transaction(() => {
-        for (const name of present()) {
-          copyTable(memory, ops, name);
-          memory.run(`DROP TABLE ${name}`);
-        }
-      }).immediate();
-    } finally {
-      ops.close();
-    }
-  } catch (error) {
-    if (!moveFailuresLogged.has(opsPath)) logLine("ERROR", `moving the run logs to ops.db failed, the old tables stay in memory.db: ${String(error)}`);
-    moveFailuresLogged.add(opsPath);
-  }
-}
-
-function copyTable(memory: Database, ops: Database, name: LogTable) {
-  // A table left at schema v2 lacks the keep columns; the missing ones stay NULL.
-  const have = new Set((memory.query(`PRAGMA table_info(${name})`).all() as Array<{ name: string }>).map((column) => column.name));
-  const columns = COLUMNS[name].filter((column) => have.has(column));
-  const rows = memory.query(`SELECT ${columns.join(", ")} FROM ${name}`).all() as Array<Record<string, unknown>>;
-  const insert = ops.query(`INSERT OR IGNORE INTO ${name}(${columns.join(", ")}) VALUES (${columns.map(() => "?").join(", ")})`);
-  ops.transaction(() => {
-    for (const row of rows) insert.run(...(columns.map((column) => row[column]) as any[]));
-  }).immediate();
-  const copied = new Set((ops.query(`SELECT id FROM ${name}`).all() as Array<{ id: number }>).map((row) => row.id));
-  const missing = rows.filter((row) => !copied.has(row.id as number)).length;
-  if (missing) throw new Error(`${name}: ${missing} of ${rows.length} rows missing after the copy`);
-}
-
 // ---- retention ------------------------------------------------------------------------------------------
 
 // 0 keeps everything. A missing or invalid value falls back to the default.

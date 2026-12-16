@@ -1,5 +1,6 @@
 import { EPISODE_BOOST } from "./episodes";
 import type { FactHit } from "./facts";
+import type { LedgerEntry } from "./haiku";
 import { dedupeByText, textKey, toStored, type StoredHit } from "./injection";
 import type { Hit } from "./search";
 
@@ -42,8 +43,8 @@ export interface Selection {
 const FACT_SNIPPET_CHARS = 160;
 
 // Each kind is judged on its own. The ledger comes first, so a hit the session already holds never takes a rank or a cap slot.
-export function selectInjection(pool: Pool, ledger: StoredHit[], termCount: number, cutoffs: Cutoffs = RECALL_CUTOFFS): Selection {
-  const seen = { ids: new Set(ledger.map((hit) => hit.messageId)), texts: new Set(ledger.map((hit) => textKey(hit))) };
+export function selectInjection(pool: Pool, ledger: LedgerEntry[], termCount: number, cutoffs: Cutoffs = RECALL_CUTOFFS): Selection {
+  const seen = { ids: new Set(ledger.map((entry) => entry.id)), texts: new Set(ledger.map(textKey)) };
   const isNew = (hit: { messageId: string; snippet: string }) => !seen.ids.has(hit.messageId) && !seen.texts.has(textKey(hit));
 
   const messages = dedupeByText(pool.messages.filter(isNew)).sort((a, b) => a.score - b.score);

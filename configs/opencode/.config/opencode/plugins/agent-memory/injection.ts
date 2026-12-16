@@ -8,7 +8,7 @@ import type { Hit } from "./search";
 
 export { RECALL_KEY };
 
-// One injected hit. Kept as data, not just text, so the ledger can be rebuilt from the log after a restart.
+// One injected hit, as the ledger stores it.
 export interface StoredHit {
   messageId: string;
   sessionId: string;
@@ -23,7 +23,7 @@ export interface StoredHit {
 export interface RunRecord {
   sessionId: string;
   messageId: string | null;
-  trigger: "prompt" | "compaction";
+  trigger: "prompt";
   startedAt: number;
   landedAt: number | null;
   haikuMs: number | null;
@@ -34,8 +34,6 @@ export interface RunRecord {
   query: unknown;
   // The ids injected by this run.
   hitIds: string[] | null;
-  // The hits injected by this run: the ledger is rebuilt from these.
-  hits: StoredHit[] | null;
   injectedChars: number;
   landedBeforeTurnEnd: boolean | null;
   error: string | null;
@@ -101,7 +99,7 @@ export function renderInjection(injection: Injection, factsRoot: string): { text
 
 // The same set in the same session and ledger epoch gives the same id, so a retry adds nothing. A compaction starts a
 // new epoch, because the first copy is then gone from the history and the findings must be able to come back.
-export function injectionId(sessionId: string, epoch: string | number, ids: string[]): string {
+export function injectionId(sessionId: string, epoch: number, ids: string[]): string {
   return `msg_${sha([sessionId, epoch, ...[...ids].sort()].join("\0")).slice(0, 26)}`;
 }
 
@@ -123,41 +121,11 @@ export function insertRun(run: RunRecord) {
   const json = (value: unknown) => (value === undefined || value === null ? null : JSON.stringify(value));
   writeOps("injection_log write", (db) => db.query(`
     INSERT INTO injection_log(session_id, message_id, trigger, started_at, landed_at, haiku_ms, search_ms, total_ms,
-      skipped_reason, query_json, hit_ids_json, hits_json, injected_chars, landed_before_turn_end, error)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      skipped_reason, query_json, hit_ids_json, injected_chars, landed_before_turn_end, error)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `).run(run.sessionId, run.messageId, run.trigger, run.startedAt, run.landedAt, run.haikuMs, run.searchMs, run.totalMs,
-    run.skippedReason, json(run.query), json(run.hitIds), json(run.hits),
+    run.skippedReason, json(run.query), json(run.hitIds),
     run.injectedChars, run.landedBeforeTurnEnd === null ? null : Number(run.landedBeforeTurnEnd), run.error));
-}
-
-// The ledger starts after the session's latest compaction and ignores rows from the old entry-based recall,
-// whose hits were never in the history.
-const SINCE_COMPACTION = `id > COALESCE((SELECT MAX(id) FROM injection_log WHERE session_id = ? AND trigger = 'compaction'), 0)`;
-
-// Every hit injected into this session's history since its last compaction. The log is optional: without it the ledger is empty.
-export function ledgerHits(ops: Database | undefined, sessionId: string): StoredHit[] {
-  try {
-    const rows = ops?.query(`
-      SELECT hits_json FROM injection_log
-      WHERE session_id = ? AND landed_at IS NOT NULL AND hits_json IS NOT NULL AND json_extract(query_json, '$.delivery') = 'synthetic' AND ${SINCE_COMPACTION}
-      ORDER BY id
-    `).all(sessionId, sessionId) as Array<{ hits_json: string }> | undefined;
-    return (rows ?? []).flatMap((row) => JSON.parse(row.hits_json) as StoredHit[]);
-  } catch (error) {
-    logLine("ERROR", `injection_log read failed: ${String(error)}`);
-    return [];
-  }
-}
-
-// Part of the injection id. Without the log it stays 0.
-export function ledgerEpoch(ops: Database | undefined, sessionId: string): number {
-  try {
-    const row = ops?.query("SELECT MAX(id) AS id FROM injection_log WHERE session_id = ? AND trigger = 'compaction'").get(sessionId) as { id: number | null } | null | undefined;
-    return row?.id ?? 0;
-  } catch (error) {
-    logLine("ERROR", `injection_log read failed: ${String(error)}`);
-    return 0;
-  }
 }
 
 export interface LogRow {
