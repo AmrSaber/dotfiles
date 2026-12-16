@@ -86,7 +86,7 @@ export function withDb<T>(work: (db: Database) => T, options?: Parameters<typeof
   }
 }
 
-export function isBusy(error: unknown): boolean {
+function isBusy(error: unknown): boolean {
   return (error as { code?: string })?.code === "SQLITE_BUSY" || /database is locked/i.test(String(error));
 }
 
