@@ -28,7 +28,7 @@ export interface DistillOptions {
 
 const MAX_QUEUE = 500;
 
-export function distillConcurrency(): number {
+function distillConcurrency(): number {
   const value = Math.floor(Number(process.env.AGENT_MEMORY_DISTILL_CONCURRENCY));
   return value >= 1 ? Math.min(value, 8) : 2;
 }

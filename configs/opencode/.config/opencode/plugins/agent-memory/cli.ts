@@ -1,8 +1,7 @@
 #!/usr/bin/env bun
 // Usage: bun plugins/agent-memory/cli.ts <command> [options]. Run without arguments for help.
 import { parseArgs } from "node:util";
-import { mkdirSync, existsSync, unlinkSync } from "node:fs";
-import { readFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, unlinkSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { backfillFromOpencode, backfillFromPalace, defaultOpencodeDb, defaultPalaceDb } from "./backfill";
 import { openDb, reindex, schemaVersion, SCHEMA_VERSION } from "./db";
@@ -15,7 +14,6 @@ import { distillSession, type SessionResult } from "./distill";
 import { distillSummary, pendingSessions } from "./distill-state";
 import { closeOps, openOpsDb, OPS_SCHEMA_VERSION, opsReader, opsSchemaVersion, opsStatus, retentionDays } from "./ops-db";
 import { listEpisodes } from "./episodes";
-import { factsDirectory } from "./facts";
 import { generateViaCli } from "./haiku";
 
 const HELP = `agent-memory CLI

@@ -18,7 +18,7 @@ export interface DistillState {
 export const BACKOFF_MS = [30_000, 120_000, 600_000, 3_600_000, 21_600_000];
 export const DAY_MS = 86_400_000;
 
-export function maxAgeDays(): number {
+function maxAgeDays(): number {
   const value = Number(process.env.AGENT_MEMORY_DISTILL_MAX_AGE_DAYS);
   return Number.isFinite(value) && value > 0 ? value : 30;
 }
@@ -98,8 +98,8 @@ export function pendingSessions(db: Database, now: number, options: { all?: bool
   return rows.map((row) => ({ sessionId: row.session_id, pending: row.pending, oldestTs: row.oldest_ts }));
 }
 
-export const DEFAULT_IDLE_MIN = 30;
-export const DEFAULT_TURNS = 5;
+const DEFAULT_IDLE_MIN = 30;
+const DEFAULT_TURNS = 5;
 
 function positive(value: string | undefined, fallback: number): number {
   const number = Number(value);

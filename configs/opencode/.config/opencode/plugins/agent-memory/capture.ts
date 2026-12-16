@@ -115,7 +115,7 @@ async function buildSnapshot(ctx: Plugin.Context, sessionID: string): Promise<Sn
 }
 
 // Message times arrive as numbers, Dates, or date-time objects depending on the client layer.
-export function toMs(value: unknown): number {
+function toMs(value: unknown): number {
   if (typeof value === "number") return value;
   if (value instanceof Date) return value.getTime();
   if (typeof value === "string") return Date.parse(value) || 0;

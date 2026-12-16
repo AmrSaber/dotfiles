@@ -237,7 +237,7 @@ bun plugins/agent-memory/cli.ts doctor
 
 ## Install and check
 
-Run the dotfiles stow task (`just stow opencode`) to expose the plugins. OpenCode watches plugin changes; `/reload` forces configuration reload if needed. No new package dependency is required beyond the existing OpenCode plugin SDK and MemPalace connection.
+Run the dotfiles stow task (`just stow opencode`) to expose the plugins. OpenCode watches plugin changes; `/reload` forces configuration reload if needed. The plugin needs no package beyond the OpenCode plugin SDK.
 
 OpenCode discovers the stowed `~/.config/opencode/plugins/agent-memory.ts` automatically. `agent-memory.ts` imports their sibling implementation modules; no explicit directory entry belongs in the config's `plugins` list. This avoids the directory-entrypoint containment check. Bun can still retain a symlinked module across reloads; verify the running behavior after code changes rather than assuming a reload replaced it.
 

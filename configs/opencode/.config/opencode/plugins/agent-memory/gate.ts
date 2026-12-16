@@ -1,7 +1,5 @@
-export const RECALL_KEY = "recalled-memory";
-
 // Messages that need no past context. Compared after lowercasing and stripping punctuation.
-export const ACKNOWLEDGEMENTS = [
+const ACKNOWLEDGEMENTS = [
   "yes", "yep", "yeah", "ok", "okay", "sure", "no", "nope", "continue", "go ahead", "go on", "proceed",
   "thanks", "thank you", "thanks a lot", "thx", "lgtm", "looks good", "looks good to me", "sounds good",
   "do it", "ship it", "great", "perfect", "nice", "done", "keep going", "carry on", "yes please", "yes do it",

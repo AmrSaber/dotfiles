@@ -17,8 +17,6 @@ import { tryLock } from "./lock";
 import { logLine } from "./log";
 import { dataDir } from "./paths";
 
-export type { FactVerdict } from "./distill-actions";
-
 export const CHUNK_CHARS = 12_000;
 const MESSAGE_CHARS = 3000;
 const CONTEXT_MESSAGES = 3;
@@ -26,8 +24,6 @@ const CONTEXT_MESSAGE_CHARS = 1200;
 const CONTEXT_CHARS = 3000;
 const SNIPPETS = 5;
 const CLI_PATH = join(dirname(fileURLToPath(import.meta.url)), "cli.ts");
-
-export type StoredRow = SessionRow;
 
 export interface DistillDeps {
   generate: (prompt: string, signal: AbortSignal) => Promise<string>;
@@ -195,7 +191,7 @@ export function skipReason(db: Database, sessionID: string): string | undefined 
   return undefined;
 }
 
-function readMessages(db: Database, sessionID: string, afterSeq: number): StoredRow[] {
+function readMessages(db: Database, sessionID: string, afterSeq: number): SessionRow[] {
   const rows = db.query("SELECT id, seq, role, ts, text, tools FROM messages WHERE session_id = ? AND seq > ? ORDER BY seq").all(sessionID, afterSeq) as any[];
   return rows.map((row) => ({ ...row, tools: JSON.parse(row.tools || "[]") }));
 }
@@ -205,14 +201,14 @@ function readMessages(db: Database, sessionID: string, afterSeq: number): Stored
 export interface Chunk {
   fromSeq: number;
   toSeq: number;
-  rows: StoredRow[];
+  rows: SessionRow[];
   text: string;
 }
 
 // Split on message boundaries. Tool names only, never tool summaries or outputs.
-export function chunkMessages(rows: StoredRow[], maxChars = CHUNK_CHARS): Chunk[] {
+export function chunkMessages(rows: SessionRow[], maxChars = CHUNK_CHARS): Chunk[] {
   const chunks: Chunk[] = [];
-  let current: StoredRow[] = [];
+  let current: SessionRow[] = [];
   let lines: string[] = [];
   let size = 0;
   const flush = () => {
@@ -233,11 +229,11 @@ export function chunkMessages(rows: StoredRow[], maxChars = CHUNK_CHARS): Chunk[
 }
 
 export interface ChunkContext {
-  rows: StoredRow[];
+  rows: SessionRow[];
   text: string;
 }
 
-export function contextEnabled(): boolean {
+function contextEnabled(): boolean {
   return !["false", "0", "no"].includes(process.env.AGENT_MEMORY_DISTILL_CONTEXT?.trim().toLowerCase() ?? "");
 }
 
@@ -245,8 +241,8 @@ export function contextEnabled(): boolean {
 // Newest ones win: older messages that do not fit the size budget are dropped.
 export function loadContext(db: Database, sessionID: string, beforeSeq: number): ChunkContext {
   const newestFirst = (db.query("SELECT id, seq, role, ts, text, tools FROM messages WHERE session_id = ? AND seq < ? ORDER BY seq DESC LIMIT ?")
-    .all(sessionID, beforeSeq, CONTEXT_MESSAGES) as any[]).map((row) => ({ ...row, tools: JSON.parse(row.tools || "[]") }) as StoredRow);
-  const rows: StoredRow[] = [];
+    .all(sessionID, beforeSeq, CONTEXT_MESSAGES) as any[]).map((row) => ({ ...row, tools: JSON.parse(row.tools || "[]") }) as SessionRow);
+  const rows: SessionRow[] = [];
   const lines: string[] = [];
   let size = 0;
   for (const row of newestFirst) {

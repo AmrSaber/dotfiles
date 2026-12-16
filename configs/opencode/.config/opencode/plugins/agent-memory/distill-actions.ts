@@ -9,8 +9,8 @@ import { logLine } from "./log";
 import { search } from "./search";
 import { expandIdentifiers } from "./text";
 
-export const MAX_CHANGES = 4;
-export const MAX_REMOVES = 2;
+const MAX_CHANGES = 4;
+const MAX_REMOVES = 2;
 export const OBSERVATION_CHARS = 6000;
 const PARAGRAPH_VIEW_CHARS = 1200;
 const MESSAGE_VIEW_CHARS = 1200;
@@ -55,7 +55,7 @@ export interface ActionOutcome {
   label: string;
 }
 
-export const ACTION_TYPES = ["search_facts", "read_fact", "search_memory", "read_session", "write_fact", "replace_fact", "remove_fact", "finish"] as const;
+const ACTION_TYPES = ["search_facts", "read_fact", "search_memory", "read_session", "write_fact", "replace_fact", "remove_fact", "finish"] as const;
 
 const HINTS: Record<string, string> = {
   not_read_in_this_run: "Call read_fact on this path first, then use the paragraph number it shows.",

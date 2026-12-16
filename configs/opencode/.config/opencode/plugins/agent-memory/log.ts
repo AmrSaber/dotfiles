@@ -1,8 +1,6 @@
 import type { Database } from "bun:sqlite";
 import { lastDbError, writeDbError } from "./db-errors";
-import { closeOps, insertEntry, opsHandle, opsReader, retentionDays, type LogEntry, type LogKind, type LogLevel } from "./ops-db";
-
-export type { LogEntry, LogKind, LogLevel };
+import { closeOps, insertEntry, opsHandle, opsReader, retentionDays, type LogEntry, type LogLevel } from "./ops-db";
 
 const DAY_MS = 86_400_000;
 

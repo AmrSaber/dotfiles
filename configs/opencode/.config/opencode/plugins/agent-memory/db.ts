@@ -83,7 +83,9 @@ export function schemaVersion(db: Database): number {
 }
 
 function migrate(db: Database) {
-  const migrations: Array<(db: Database) => void> = [migrateV1, migrateV2, migrateV3, migrateV4, migrateV5, migrateV6, migrateV7, migrateV8];
+  // Versions 3, 4 and 7 only mark a version number: their schema changes moved to ops.db or were undone by a later step.
+  const noop = () => {};
+  const migrations: Array<(db: Database) => void> = [migrateV1, migrateV2, noop, noop, migrateV5, migrateV6, noop, migrateV8];
   // An up-to-date database must not take the write lock just to open.
   if (schemaVersion(db) >= migrations.length) return;
   // IMMEDIATE so two processes opening a fresh DB cannot both create the schema.
@@ -139,7 +141,6 @@ function migrateV1(db: Database) {
   `);
 }
 
-// The v2 injection log moved to ops.db in v7; a fresh database no longer creates it.
 function migrateV2(db: Database) {
   db.run(`
     CREATE TABLE IF NOT EXISTS session_flags (
@@ -149,13 +150,6 @@ function migrateV2(db: Database) {
     );
   `);
 }
-
-// The injection log's keep columns belong to ops.db now (its schema has them from the start).
-function migrateV3(_db: Database) {}
-
-// Facts index tables. They are gone from v6 (the facts are searched in the Markdown files), but a fresh database
-// still runs this step so every version number keeps its meaning; v6 then drops them.
-function migrateV4(_db: Database) {}
 
 // Distiller state: a per-session watermark and the episodes it wrote. The per-chunk log lives in ops.db.
 function migrateV5(db: Database) {
@@ -215,9 +209,6 @@ function migrateV6(db: Database) {
   `);
 }
 
-// The run logs live in ops.db. This step only marks the version.
-function migrateV7(_db: Database) {}
-
 // The recall ledger: what each session already holds from recall since its last compaction, and the session's epoch.
 // The old log tables are dropped; a database that still had them loses only disposable run history.
 function migrateV8(db: Database) {
@@ -243,7 +234,7 @@ function migrateV8(db: Database) {
   `);
 }
 
-export function upsertSession(db: Database, session: SessionInput) {
+function upsertSession(db: Database, session: SessionInput) {
   db.query(`
     INSERT INTO sessions(id, title, directory, parent_id, created_at, updated_at)
     VALUES (?1, ?2, ?3, ?4, ?5, ?6)

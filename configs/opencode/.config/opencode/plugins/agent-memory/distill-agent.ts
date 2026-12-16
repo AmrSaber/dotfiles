@@ -4,12 +4,12 @@ import { buildDistillPrompt, buildRepairPrompt } from "./distill-prompt";
 import type { SourceScope } from "./distill-validate";
 import type { EpisodeInput } from "./episodes";
 
-export const MAX_STEPS = 8;
-export const MAX_ACTIONS_PER_STEP = 6;
+const MAX_STEPS = 8;
+const MAX_ACTIONS_PER_STEP = 6;
 export const PROMPT_BUDGET_CHARS = 60_000;
-export const TRACE_CHARS = 20_000;
-export const CALL_TIMEOUT_MS = 60_000;
-export const RUN_TIMEOUT_MS = 180_000;
+const TRACE_CHARS = 20_000;
+const CALL_TIMEOUT_MS = 60_000;
+const RUN_TIMEOUT_MS = 180_000;
 const MAX_EPISODES = 4;
 const MAX_REPAIRS = 2;
 const ACTION_ECHO_CHARS = 700;

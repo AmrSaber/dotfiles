@@ -3,7 +3,7 @@ import type { LedgerEntry } from "./haiku";
 import type { StoredHit } from "./injection";
 
 const DAY_MS = 86_400_000;
-export const LEDGER_RETENTION_DAYS = 180;
+const LEDGER_RETENTION_DAYS = 180;
 
 // What this session already holds from recall since its last compaction, oldest first.
 export function ledgerEntries(db: Database, sessionId: string): LedgerEntry[] {

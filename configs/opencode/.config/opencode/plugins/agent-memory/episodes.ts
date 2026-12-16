@@ -27,7 +27,7 @@ export interface EpisodeRow {
 export const EPISODE_BOOST = 1.2;
 const SUMMARY_CHARS = 600;
 
-export function episodeKey(sessionId: string, fromSeq: number, toSeq: number, title: string): string {
+function episodeKey(sessionId: string, fromSeq: number, toSeq: number, title: string): string {
   return sha(`${sessionId}\0${fromSeq}\0${toSeq}\0${title}`);
 }
 

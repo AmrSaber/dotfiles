@@ -39,7 +39,7 @@ export function listFacts(root: string): Fact[] {
   return listFactPaths(root).map((path) => ({ path, description: parseFrontMatter(readFileSync(path, "utf8")).description }));
 }
 
-export function listFactPaths(root: string): string[] {
+function listFactPaths(root: string): string[] {
   const files: string[] = [];
   const visit = (directory: string) => {
     for (const entry of readdirSync(directory, { withFileTypes: true })) {

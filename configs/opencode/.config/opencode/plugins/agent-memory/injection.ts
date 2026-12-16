@@ -1,12 +1,9 @@
 import type { Database } from "bun:sqlite";
 import { join } from "node:path";
 import { sha } from "./facts";
-import { RECALL_KEY } from "./gate";
 import { appendLog } from "./log";
 import { recallText } from "./log-text";
 import type { Hit } from "./search";
-
-export { RECALL_KEY };
 
 // One injected hit, as the ledger stores it.
 export interface StoredHit {
