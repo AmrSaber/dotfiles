@@ -76,7 +76,7 @@ export function lastError(): string | undefined {
   let logged: { line: string; at: number } | undefined;
   const ops = opsReader();
   try {
-    const row = ops?.query("SELECT ts, text FROM log WHERE level = 'error' ORDER BY ts DESC, id DESC LIMIT 1").get() as { ts: number; text: string } | null | undefined;
+    const row = ops && queryLogs(ops, { level: "error", limit: 1 })[0];
     if (row) logged = { line: `[${new Date(row.ts).toISOString()}] ${row.text}`, at: row.ts };
   } catch {
     // An unreadable table is reported by the ops db check.

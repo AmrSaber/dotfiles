@@ -52,16 +52,16 @@ const SUMMARY_MAX = 120;
 
 // Summarize the tool input only. Tool output is never stored.
 export function summarizeInput(input: unknown): string {
-  if (typeof input === "string") return clip(input);
+  if (typeof input === "string") return clipSummary(input);
   if (!input || typeof input !== "object") return "";
   const record = input as Record<string, unknown>;
   for (const key of SUMMARY_KEYS) {
     const value = scalar(record[key]);
-    if (value) return clip(value);
+    if (value) return clipSummary(value);
   }
   for (const value of Object.values(record)) {
     const found = scalar(value);
-    if (found) return clip(found);
+    if (found) return clipSummary(found);
   }
   return "";
 }
@@ -73,7 +73,7 @@ function scalar(value: unknown): string {
 }
 
 // Redact before cutting so a secret is never split across the limit.
-function clip(text: string): string {
+function clipSummary(text: string): string {
   const flat = redact(text).replace(/\s+/g, " ").trim();
   return flat.length > SUMMARY_MAX ? `${flat.slice(0, SUMMARY_MAX - 1)}…` : flat;
 }
@@ -92,4 +92,27 @@ export function fromAssistantParts(parts: unknown): { text: string; tools: ToolR
     }
   }
   return { text: texts.join("\n").trim(), tools };
+}
+
+export function clip(text: string, max: number): string {
+  const flat = text.replace(/\s+/g, " ").trim();
+  return flat.length > max ? `${flat.slice(0, max)}…` : flat;
+}
+
+// Models wrap JSON in fences or prose and sometimes drop the quotes around keys, so parse the outermost braces and
+// accept bare keys. Returns undefined when the text has no braces; throws the JSON error when the braces hold no JSON.
+export function parseLooseJson(text: string): any {
+  const start = text.indexOf("{");
+  const end = text.lastIndexOf("}");
+  if (start < 0 || end <= start) return undefined;
+  const body = text.slice(start, end + 1);
+  try {
+    return JSON.parse(body);
+  } catch (first) {
+    try {
+      return JSON.parse(body.replace(/([{,]\s*)([A-Za-z_][A-Za-z0-9_]*)\s*:/g, '$1"$2":'));
+    } catch {
+      throw first;
+    }
+  }
 }

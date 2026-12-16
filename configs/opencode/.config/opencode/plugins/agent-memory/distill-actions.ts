@@ -7,7 +7,7 @@ import { checkPath, editParagraph, writeFact } from "./facts-write";
 import { alreadyRecorded, checkChange, PREFERENCES, restatesPreference, type Kind, type SourceScope } from "./distill-validate";
 import { logLine } from "./log";
 import { search } from "./search";
-import { expandIdentifiers } from "./text";
+import { clip, expandIdentifiers } from "./text";
 import { isoDay, isoMinute } from "./time";
 
 const MAX_CHANGES = 4;
@@ -33,6 +33,12 @@ export interface SessionRow {
   ts: number;
   text: string;
   tools: Array<{ name: string }>;
+}
+
+export const SESSION_ROW_COLUMNS = "id, seq, role, ts, text, tools";
+
+export function toSessionRow(row: any): SessionRow {
+  return { ...row, tools: JSON.parse(row.tools || "[]") };
 }
 
 export interface RunState {
@@ -161,13 +167,13 @@ function readSessionAction(state: RunState, a: Record<string, any>): ActionOutco
   const after = number(a.after_seq);
   const before = number(a.before_seq) ?? state.scope.fromSeq;
   const rows = (after !== undefined
-    ? state.db.query("SELECT id, seq, role, ts, text, tools FROM messages WHERE session_id = ? AND seq > ? ORDER BY seq LIMIT ?").all(state.sessionID, after, count)
-    : (state.db.query("SELECT id, seq, role, ts, text, tools FROM messages WHERE session_id = ? AND seq < ? ORDER BY seq DESC LIMIT ?").all(state.sessionID, before, count) as any[]).reverse()) as any[];
+    ? state.db.query(`SELECT ${SESSION_ROW_COLUMNS} FROM messages WHERE session_id = ? AND seq > ? ORDER BY seq LIMIT ?`).all(state.sessionID, after, count)
+    : (state.db.query(`SELECT ${SESSION_ROW_COLUMNS} FROM messages WHERE session_id = ? AND seq < ? ORDER BY seq DESC LIMIT ?`).all(state.sessionID, before, count) as any[]).reverse()) as any[];
   if (!rows.length) return { observation: "no messages in that direction.", label: "ok: 0" };
   const lines: string[] = [];
   let size = 0;
   for (const row of rows) {
-    const line = `#${row.seq} ${formatMessage({ ...row, tools: JSON.parse(row.tools || "[]") }, MESSAGE_VIEW_CHARS)}`;
+    const line = `#${row.seq} ${formatMessage(toSessionRow(row), MESSAGE_VIEW_CHARS)}`;
     if (size + line.length > OBSERVATION_CHARS) break;
     size += line.length + 2;
     lines.push(line);
@@ -313,9 +319,4 @@ export function formatMessage(row: SessionRow, limit: number): string {
 
 function termList(value: unknown): string[] {
   return (Array.isArray(value) ? value : []).filter((term): term is string => typeof term === "string" && !!term.trim()).map((term) => term.trim().slice(0, 80)).slice(0, 8);
-}
-
-export function clip(text: string, max: number): string {
-  const flat = text.replace(/\s+/g, " ").trim();
-  return flat.length > max ? `${flat.slice(0, max)}…` : flat;
 }

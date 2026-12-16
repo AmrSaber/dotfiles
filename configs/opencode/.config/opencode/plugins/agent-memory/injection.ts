@@ -2,7 +2,7 @@ import type { Database } from "bun:sqlite";
 import { join } from "node:path";
 import { isOff } from "./env";
 import { sha } from "./facts";
-import { appendLog } from "./log";
+import { appendLog, queryLogs } from "./log";
 import { recallText } from "./log-text";
 import type { Hit } from "./search";
 import { hasTable } from "./sqlite";
@@ -124,8 +124,7 @@ export interface RunRow extends RunRecord {
 // The latest recall runs, newest first.
 export function recentRuns(db: Database | undefined, limit: number): RunRow[] {
   if (!db || !hasTable(db, "log")) return [];
-  const rows = db.query("SELECT id, ts, session_id, ref, duration_ms, data FROM log WHERE kind = 'recall' ORDER BY ts DESC, id DESC LIMIT ?").all(limit) as any[];
-  return rows.map((row) => ({ ...JSON.parse(row.data), id: row.id, sessionId: row.session_id, messageId: row.ref, startedAt: row.ts, totalMs: row.duration_ms }));
+  return queryLogs(db, { kind: "recall", limit }).map((row) => ({ ...row.data, id: row.id, sessionId: row.sessionId, messageId: row.ref, startedAt: row.ts, totalMs: row.durationMs }));
 }
 
 export interface LatencyStats {

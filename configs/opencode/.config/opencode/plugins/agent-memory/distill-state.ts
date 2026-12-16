@@ -1,6 +1,6 @@
 import type { Database } from "bun:sqlite";
 import { isOff, positiveNumber } from "./env";
-import { appendLog } from "./log";
+import { appendLog, queryLogs } from "./log";
 import { distillText } from "./log-text";
 import { CLI_PATH } from "./paths";
 import { hasTable } from "./sqlite";
@@ -203,8 +203,8 @@ export function distillSummary(db: Database, ops: Database | undefined, now = Da
     factsReplacedWeek: week.replaced ?? 0,
     factsRemovedWeek: week.removed ?? 0,
     factsRejectedWeek: week.rejected ?? 0,
-    lastErrors: ((logged?.query("SELECT ts, session_id, json_extract(data, '$.error') AS error FROM log WHERE kind = 'distill' AND level = 'error' ORDER BY ts DESC, id DESC LIMIT 3").all() ?? []) as any[])
-      .map((row) => ({ at: row.ts, sessionId: row.session_id, error: row.error })),
+    lastErrors: (logged ? queryLogs(logged, { kind: "distill", level: "error", limit: 3 }) : [])
+      .map((row) => ({ at: row.ts, sessionId: row.sessionId!, error: row.data?.error })),
   };
 }
 

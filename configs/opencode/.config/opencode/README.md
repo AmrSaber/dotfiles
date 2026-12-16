@@ -25,7 +25,7 @@ agent-memory stores every user and assistant message in one SQLite database and 
 | `plugins/agent-memory/sqlite.ts` | `hasTable` and `schemaVersion`, shared by both databases. |
 | `plugins/agent-memory/env.ts` | On/off and positive-number environment settings. |
 | `plugins/agent-memory/time.ts` | `DAY_MS` and the two date formats. |
-| `plugins/agent-memory/text.ts` | Redact secrets, expand identifiers, summarize tool input. |
+| `plugins/agent-memory/text.ts` | Redact secrets, expand identifiers, summarize tool input, clip text, parse the lenient JSON of model replies. |
 | `plugins/agent-memory/search.ts` | Search, context, get, list sessions, status. |
 | `plugins/agent-memory/tools.ts` | Register the `memory_*` tools. |
 | `plugins/agent-memory/recall.ts` | Recall worker: `prompt`, `context` and `compaction` hooks, delivery timing, `/memory` command, latency and failure warnings. |

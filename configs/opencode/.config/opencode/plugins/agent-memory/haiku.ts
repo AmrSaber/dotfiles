@@ -1,5 +1,6 @@
 import type { Plugin } from "@opencode/plugin";
 import { resolveFastModel, type ModelRef } from "./model";
+import { clip, parseLooseJson } from "./text";
 
 export interface RecallQuery {
   skip: boolean;
@@ -48,22 +49,9 @@ export function buildPrompt(history: HistoryMessage[], message: string, ledger: 
   ].filter(Boolean).join("\n\n");
 }
 
-// Models sometimes echo a schema written without quotes ({skip:true}); accept bare keys but nothing else loose.
-function parseLooseJson(text: string): any {
-  try {
-    return JSON.parse(text);
-  } catch {
-    return JSON.parse(text.replace(/([{,]\s*)([A-Za-z_][A-Za-z0-9_]*)\s*:/g, '$1"$2":'));
-  }
-}
-
-// Models wrap JSON in fences or prose, so parse the outermost braces.
 export function parseRecallJson(text: string): RecallQuery | undefined {
-  const start = text.indexOf("{");
-  const end = text.lastIndexOf("}");
-  if (start < 0 || end <= start) return undefined;
   try {
-    const value = parseLooseJson(text.slice(start, end + 1));
+    const value = parseLooseJson(text);
     if (!value || typeof value !== "object") return undefined;
     const fts = (Array.isArray(value.fts) ? value.fts : [])
       .filter((term: unknown): term is string => typeof term === "string")
@@ -99,11 +87,6 @@ async function generateWithSettle(ctx: Plugin.Context, model: ModelRef, prompt: 
     }
     throw error;
   }
-}
-
-function clip(text: string, max: number): string {
-  const flat = text.replace(/\s+/g, " ").trim();
-  return flat.length > max ? `${flat.slice(0, max)}…` : flat;
 }
 
 // For the CLI, which has no plugin context: the same endpoint through the `opencode api` command.

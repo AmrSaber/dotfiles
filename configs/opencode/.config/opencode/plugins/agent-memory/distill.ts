@@ -2,7 +2,7 @@ import type { Database } from "bun:sqlite";
 import { relative } from "node:path";
 import { openDb } from "./db";
 import { isOff } from "./env";
-import { formatMessage, type FactVerdict, type SessionRow } from "./distill-actions";
+import { formatMessage, SESSION_ROW_COLUMNS, toSessionRow, type FactVerdict, type SessionRow } from "./distill-actions";
 import { runAgent, type AgentResult } from "./distill-agent";
 import {
   clearDirty, distillEnabled, ensureState, getState, insertLog, markDirty, maxSeq, recordFailure, recordSkipped, resetState, stageDistillWarning,
@@ -192,8 +192,7 @@ export function skipReason(db: Database, sessionID: string): string | undefined 
 }
 
 function readMessages(db: Database, sessionID: string, afterSeq: number): SessionRow[] {
-  const rows = db.query("SELECT id, seq, role, ts, text, tools FROM messages WHERE session_id = ? AND seq > ? ORDER BY seq").all(sessionID, afterSeq) as any[];
-  return rows.map((row) => ({ ...row, tools: JSON.parse(row.tools || "[]") }));
+  return (db.query(`SELECT ${SESSION_ROW_COLUMNS} FROM messages WHERE session_id = ? AND seq > ? ORDER BY seq`).all(sessionID, afterSeq) as any[]).map(toSessionRow);
 }
 
 // ---- chunks -----------------------------------------------------------------------------------------
@@ -236,8 +235,8 @@ export interface ChunkContext {
 // The messages right before a chunk, so "agreed" or "do that" can be read against what was proposed.
 // Newest ones win: older messages that do not fit the size budget are dropped.
 export function loadContext(db: Database, sessionID: string, beforeSeq: number): ChunkContext {
-  const newestFirst = (db.query("SELECT id, seq, role, ts, text, tools FROM messages WHERE session_id = ? AND seq < ? ORDER BY seq DESC LIMIT ?")
-    .all(sessionID, beforeSeq, CONTEXT_MESSAGES) as any[]).map((row) => ({ ...row, tools: JSON.parse(row.tools || "[]") }) as SessionRow);
+  const newestFirst = (db.query(`SELECT ${SESSION_ROW_COLUMNS} FROM messages WHERE session_id = ? AND seq < ? ORDER BY seq DESC LIMIT ?`)
+    .all(sessionID, beforeSeq, CONTEXT_MESSAGES) as any[]).map(toSessionRow);
   const rows: SessionRow[] = [];
   const lines: string[] = [];
   let size = 0;
