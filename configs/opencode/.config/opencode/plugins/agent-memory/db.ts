@@ -24,15 +24,17 @@ export interface MessageInput {
   tools?: ToolRef[];
 }
 
-export function openDb(path = dbPath(), options: { readonly?: boolean } = {}): Database {
+// `busyTimeoutMs` bounds how long a locked database blocks this thread; callers inside the shared server pass a short one.
+export function openDb(path = dbPath(), options: { readonly?: boolean; busyTimeoutMs?: number } = {}): Database {
+  const busyTimeoutMs = options.busyTimeoutMs ?? 5000;
   if (options.readonly) {
     const db = new Database(path, { readonly: true });
-    db.run("PRAGMA busy_timeout = 5000");
+    db.run(`PRAGMA busy_timeout = ${busyTimeoutMs}`);
     return db;
   }
   mkdirSync(dirname(path), { recursive: true });
   const db = new Database(path, { create: true });
-  db.run("PRAGMA busy_timeout = 5000");
+  db.run(`PRAGMA busy_timeout = ${busyTimeoutMs}`);
   enableWal(db);
   db.run("PRAGMA synchronous = NORMAL");
   db.run("PRAGMA foreign_keys = ON");
@@ -69,6 +71,8 @@ export function schemaVersion(db: Database): number {
 
 function migrate(db: Database) {
   const migrations: Array<(db: Database) => void> = [migrateV1, migrateV2, migrateV3, migrateV4, migrateV5, migrateV6, migrateV7];
+  // An up-to-date database must not take the write lock just to open.
+  if (schemaVersion(db) >= migrations.length) return;
   // IMMEDIATE so two processes opening a fresh DB cannot both create the schema.
   db.transaction(() => {
     for (let version = schemaVersion(db); version < migrations.length; version++) {
