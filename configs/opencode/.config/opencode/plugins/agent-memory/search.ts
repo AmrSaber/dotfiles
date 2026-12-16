@@ -51,9 +51,10 @@ const SNIPPET_CHARS = 300;
 
 // A child session has a parent id, or its first message is a spawn brief (some briefs have no parent recorded).
 // Bridge markers are system text. Neither is past knowledge, so recall skips them; memory_search still finds them.
-const RECALL_FILTER = `(s.parent_id IS NULL
-  AND NOT EXISTS (SELECT 1 FROM messages f WHERE f.session_id = m.session_id AND f.seq = 1 AND f.text LIKE 'You are a subagent%')
-  AND m.text NOT LIKE '[slack-bridge%' AND m.text NOT LIKE '[slack-recover%')`;
+export const notSubagent = (sessionColumn: string) => `(s.parent_id IS NULL
+  AND NOT EXISTS (SELECT 1 FROM messages f WHERE f.session_id = ${sessionColumn} AND f.seq = 1 AND f.text LIKE 'You are a subagent%'))`;
+
+const RECALL_FILTER = `(${notSubagent("m.session_id")} AND m.text NOT LIKE '[slack-bridge%' AND m.text NOT LIKE '[slack-recover%')`;
 
 export function search(db: Database, input: SearchInput): Hit[] {
   const terms = collectTerms(input);

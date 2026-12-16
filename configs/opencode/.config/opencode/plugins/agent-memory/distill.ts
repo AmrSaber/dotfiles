@@ -58,7 +58,6 @@ export interface ChunkResult {
   episodes: EpisodeInput[];
   facts: FactVerdict[];
   trace: string;
-  note: string;
   actions: Record<string, number>;
 }
 
@@ -288,7 +287,7 @@ async function distillChunk(db: Database, deps: DistillDeps, sessionID: string, 
 function toChunkResult(chunk: Chunk, agent: AgentResult): ChunkResult {
   return {
     fromSeq: chunk.fromSeq, toSeq: chunk.toSeq, modelMs: agent.modelMs, steps: agent.steps, modelCalls: agent.modelCalls, promptChars: agent.promptChars,
-    episodes: agent.episodes, facts: agent.verdicts, trace: agent.trace, note: agent.note, actions: agent.actions,
+    episodes: agent.episodes, facts: agent.verdicts, trace: agent.trace, actions: agent.actions,
   };
 }
 

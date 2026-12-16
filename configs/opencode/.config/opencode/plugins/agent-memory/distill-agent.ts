@@ -45,7 +45,6 @@ export interface AgentResult {
   actions: Record<string, number>;
   // Compact JSON of every step: the actions and their outcomes.
   trace: string;
-  note: string;
 }
 
 interface Step {
@@ -123,7 +122,7 @@ export async function runAgent(input: AgentInput): Promise<AgentResult> {
     const note = typeof finish.note === "string" ? clip(finish.note, 300) : "";
     entry.a.push({ t: "finish", o: `ok: ${episodes.length} episodes`, ...(note ? { x: clip(note, 160) } : {}) });
     return {
-      episodes, verdicts: state.verdicts, steps: steps.length, modelCalls, modelMs, promptChars, actions: counts, trace: serializeTrace(trace), note,
+      episodes, verdicts: state.verdicts, steps: steps.length, modelCalls, modelMs, promptChars, actions: counts, trace: serializeTrace(trace),
     };
   }
   throw new Error(`distiller did not finish within ${MAX_STEPS} steps`);
