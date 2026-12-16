@@ -323,9 +323,9 @@ function doctor(path: string, json: boolean) {
 function journalCheck(path: string) {
   const name = "journal mode";
   const header = new Uint8Array(readFileSync(path).subarray(0, 20));
-  const leftovers = ["-wal", "-shm"].filter((suffix) => existsSync(path + suffix));
-  if (header[18] === 2) return { name, ok: false, detail: "WAL: another connection kept memory.db from switching to TRUNCATE; it switches on the next open without other connections" };
-  return { name, ok: leftovers.length === 0, detail: leftovers.length ? `rollback journal, but ${leftovers.join(" and ")} remain beside memory.db` : "TRUNCATE (rollback journal), no -wal or -shm files" };
+  return header[18] === 2
+    ? { name, ok: true, detail: "WAL" }
+    : { name, ok: false, detail: "rollback journal: another connection kept memory.db from switching to WAL; it switches on the next open without other connections" };
 }
 
 function opsCheck(ops: ReturnType<typeof opsReader>, path: string) {

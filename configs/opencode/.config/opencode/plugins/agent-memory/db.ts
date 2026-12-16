@@ -34,28 +34,32 @@ export function openDb(path = dbPath(), options: { readonly?: boolean; busyTimeo
   }
   mkdirSync(dirname(path), { recursive: true });
   const db = new Database(path, { create: true });
-  useTruncateJournal(db);
+  useWal(db);
   db.run(`PRAGMA busy_timeout = ${busyTimeoutMs}`);
   db.run("PRAGMA foreign_keys = ON");
   migrate(db);
   return db;
 }
 
-// memory.db uses a rollback journal that is truncated, not deleted, after each commit: one file, no -wal and -shm
-// files to back up or lose. Only WAL is stored in the file, so every connection sets the mode itself. Leaving WAL
-// needs exclusive access, so a database that is still in WAL waits briefly for other connections to close. When it
-// cannot switch, the process keeps WAL and reports it once; the next restart switches.
+// memory.db runs in WAL mode with synchronous NORMAL: a commit appends to the log without a disk sync, so a write
+// inside the shared server takes about 0.1 ms, and readers in other processes do not block it. WAL is stored in the
+// file, but converting a database from another mode needs exclusive access, so a connection that finds another mode
+// waits briefly for other connections to close. When it cannot convert, it keeps the current mode and reports it
+// once; the next open without other connections converts.
 const SWITCH_ATTEMPTS = 10;
 const SWITCH_WAIT_MS = 50;
 let switchFailureLogged = false;
 
-function useTruncateJournal(db: Database) {
+function useWal(db: Database) {
   db.run(`PRAGMA busy_timeout = ${SWITCH_WAIT_MS}`);
   const attempts = switchFailureLogged ? 1 : SWITCH_ATTEMPTS;
   for (let attempt = 1; ; attempt++) {
     try {
-      const row = db.query("PRAGMA journal_mode = TRUNCATE").get() as { journal_mode: string };
-      if (row.journal_mode === "truncate") return;
+      const row = db.query("PRAGMA journal_mode = WAL").get() as { journal_mode: string };
+      if (row.journal_mode === "wal") {
+        db.run("PRAGMA synchronous = NORMAL");
+        return;
+      }
     } catch (error) {
       if (!/SQLITE_BUSY|locked/i.test(String(error))) throw error;
     }
@@ -64,7 +68,7 @@ function useTruncateJournal(db: Database) {
   }
   if (switchFailureLogged) return;
   switchFailureLogged = true;
-  logLine("WARN", "memory.db stays in WAL mode: another connection holds it, so it cannot switch to TRUNCATE until that closes");
+  logLine("WARN", "memory.db stays in its old journal mode: another connection holds it, so it cannot switch to WAL until that closes");
 }
 
 export function dbExists(path = dbPath()): boolean {
