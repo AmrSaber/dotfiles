@@ -8,7 +8,8 @@ import { takeDistillWarning } from "./distill-state";
 import { RECALL_CUTOFFS, selectInjection, type Cutoffs, type Selection } from "./cutoffs";
 import { searchEpisodes } from "./episodes";
 import { factsDirectory, searchFacts } from "./facts";
-import { isDisabled, subscribeEvents, type ActivityType, type TurnEndType } from "./events";
+import { isOff, positiveNumber } from "./env";
+import { subscribeEvents, type ActivityType, type TurnEndType } from "./events";
 import { readFlag, writeFlag } from "./flags";
 import { gateReason, stripSlackPrefix } from "./gate";
 import { buildPrompt, generateText, parseRecallJson, type HistoryMessage, type LedgerEntry } from "./haiku";
@@ -41,8 +42,8 @@ const AGENT_INSTRUCTIONS = [
 
 // The worker runs beside the turn, so Haiku's own 1 to 3 s is normal. Warn only when the entry lands
 // late enough to miss a typical turn; AGENT_MEMORY_SLOW_MS / AGENT_MEMORY_LIMIT_MS override.
-const slowMs = () => Number(process.env.AGENT_MEMORY_SLOW_MS) || 5000;
-const limitMs = () => Number(process.env.AGENT_MEMORY_LIMIT_MS) || 10000;
+const slowMs = () => positiveNumber("AGENT_MEMORY_SLOW_MS", 5000);
+const limitMs = () => positiveNumber("AGENT_MEMORY_LIMIT_MS", 10000);
 const FAILURES_BEFORE_WARNING = 3;
 const LEDGER_ATTEMPTS = 3;
 const LEDGER_RETRY_MS = 500;
@@ -133,7 +134,7 @@ export async function registerRecall(ctx: Plugin.Context, options: RecallOptions
 
   // Must return at once: the worker runs in the background.
   function scheduleRecall(sessionID: string, messageId: string, text: string) {
-    if (isDisabled(process.env.AGENT_MEMORY_RECALL)) return;
+    if (isOff("AGENT_MEMORY_RECALL")) return;
     const state = stateFor(sessionID);
     refreshFlags(state, sessionID);
     start(sessionID, state, { messageId, text });
@@ -189,7 +190,6 @@ export async function registerRecall(ctx: Plugin.Context, options: RecallOptions
 
   async function pipeline(sessionID: string, state: SessionState, job: Job): Promise<Outcome> {
     await state.parentReady;
-    if (!recallEnabled()) return { skippedReason: "disabled" };
     if (optedOut(state)) return { skippedReason: "opted_out" };
     const reason = gateReason(job.text);
     if (reason) return { skippedReason: reason };

@@ -1,7 +1,8 @@
 import type { Plugin } from "@opencode/plugin";
 import { existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { isDisabled, subscribeTurnEnds } from "./events";
+import { isOff } from "./env";
+import { subscribeTurnEnds } from "./events";
 import { lockWithTimeout, tryLock } from "./lock";
 import { logLine } from "./log";
 import { dataDir } from "./paths";
@@ -15,12 +16,12 @@ export interface CaptureOptions {
 export async function registerCapture(ctx: Plugin.Context, options: CaptureOptions = {}): Promise<() => Promise<void>> {
   const retryDelayMs = options.retryDelayMs ?? 1000;
   const compactionHook = await ctx.session.hook("compaction", async (event) => {
-    if (!isDisabled(process.env.AGENT_MEMORY_CAPTURE)) await capture(ctx, event.sessionID);
+    if (!isOff("AGENT_MEMORY_CAPTURE")) await capture(ctx, event.sessionID);
   });
   const eventController = new AbortController();
   // The server never publishes session.idle for ordinary turns, so capture on turn-end events.
   const events = subscribeTurnEnds(ctx, eventController.signal, retryDelayMs, async (event) => {
-    if (!isDisabled(process.env.AGENT_MEMORY_CAPTURE)) await capture(ctx, event.data.sessionID);
+    if (!isOff("AGENT_MEMORY_CAPTURE")) await capture(ctx, event.data.sessionID);
   });
 
   return async () => {

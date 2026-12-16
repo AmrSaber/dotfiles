@@ -1,8 +1,8 @@
 import type { Database } from "bun:sqlite";
 import type { LedgerEntry } from "./haiku";
 import type { StoredHit } from "./injection";
+import { DAY_MS, isoDay } from "./time";
 
-const DAY_MS = 86_400_000;
 const LEDGER_RETENTION_DAYS = 180;
 
 // What this session already holds from recall since its last compaction, oldest first.
@@ -24,7 +24,7 @@ export function recordInjection(db: Database, sessionId: string, epoch: number, 
   db.transaction(() => {
     for (const hit of hits) {
       insert.run(sessionId, epoch, hit.messageId, hit.fact ? "fact" : hit.episode ? "episode" : "message",
-        new Date(hit.ts).toISOString().slice(0, 10), hit.fact?.path ?? hit.episode?.title ?? hit.title, hit.snippet, now);
+        isoDay(hit.ts), hit.fact?.path ?? hit.episode?.title ?? hit.title, hit.snippet, now);
     }
   }).immediate();
 }

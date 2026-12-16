@@ -1,5 +1,6 @@
 import type { Plugin } from "@opencode/plugin";
 import { registerCapture } from "./capture";
+import { isOff } from "./env";
 import { registerDistill } from "./distill-triggers";
 import { factsDirectory, listFacts } from "./facts";
 import { agentInstructions, renderCatalogue } from "./facts-rules";
@@ -31,7 +32,7 @@ export async function registerAgentMemory(ctx: Plugin.Context): Promise<() => Pr
 
 // On by default; AGENT_MEMORY_FACTS=off|0|no turns it off. This replaces the organic-facts plugin.
 export function injectFacts(system: Array<{ type: "text"; text: string }>) {
-  if (["off", "0", "no", "false"].includes(process.env.AGENT_MEMORY_FACTS?.trim().toLowerCase() ?? "")) return;
+  if (isOff("AGENT_MEMORY_FACTS")) return;
   try {
     system.push({ type: "text", text: agentInstructions() });
     const root = factsDirectory();

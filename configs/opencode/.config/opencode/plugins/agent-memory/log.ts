@@ -1,8 +1,7 @@
 import type { Database } from "bun:sqlite";
 import { lastDbError, writeDbError } from "./db-errors";
+import { DAY_MS } from "./time";
 import { closeOps, insertEntry, opsHandle, opsReader, retentionDays, type LogEntry, type LogLevel } from "./ops-db";
-
-const DAY_MS = 86_400_000;
 
 // The one way to write a log row. The insert and the rotation (rows older than the retention) share a transaction,
 // so a failed insert deletes nothing. Plugins have no logger and console output is dropped, so this must never throw:

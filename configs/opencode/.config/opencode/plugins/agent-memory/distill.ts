@@ -2,6 +2,7 @@ import type { Database } from "bun:sqlite";
 import { dirname, join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
 import { openDb } from "./db";
+import { isOff } from "./env";
 import { formatMessage, type FactVerdict, type SessionRow } from "./distill-actions";
 import { runAgent, type AgentResult } from "./distill-agent";
 import {
@@ -16,6 +17,7 @@ import { cheapTerms } from "./gate";
 import { tryLock } from "./lock";
 import { logLine } from "./log";
 import { dataDir } from "./paths";
+import { isoDay } from "./time";
 
 export const CHUNK_CHARS = 12_000;
 const MESSAGE_CHARS = 3000;
@@ -233,10 +235,6 @@ export interface ChunkContext {
   text: string;
 }
 
-function contextEnabled(): boolean {
-  return !["false", "0", "no"].includes(process.env.AGENT_MEMORY_DISTILL_CONTEXT?.trim().toLowerCase() ?? "");
-}
-
 // The messages right before a chunk, so "agreed" or "do that" can be read against what was proposed.
 // Newest ones win: older messages that do not fit the size budget are dropped.
 export function loadContext(db: Database, sessionID: string, beforeSeq: number): ChunkContext {
@@ -279,11 +277,11 @@ async function distillChunk(db: Database, deps: DistillDeps, sessionID: string, 
   const now = deps.now ?? Date.now;
   const root = factsDirectory();
   const title = (db.query("SELECT title FROM sessions WHERE id = ?").get(sessionID) as { title: string | null } | null)?.title ?? null;
-  const earlier = contextEnabled() ? loadContext(db, sessionID, chunk.fromSeq) : { rows: [], text: "" };
+  const earlier = !isOff("AGENT_MEMORY_DISTILL_CONTEXT") ? loadContext(db, sessionID, chunk.fromSeq) : { rows: [], text: "" };
   const scope: SourceScope = { fromSeq: chunk.fromSeq, toSeq: chunk.toSeq, contextIds: new Set(earlier.rows.map((row) => row.id)) };
 
   const agent = await runAgent({
-    db, sessionID, sessionTitle: title, root, today: new Date(now()).toISOString().slice(0, 10), scope,
+    db, sessionID, sessionTitle: title, root, today: isoDay(now()), scope,
     excerpt: { text: chunk.text, ids: chunk.rows.map((row) => row.id) }, context: { text: earlier.text }, ...factsContext(root, chunk.text),
     dryRun: options.dryRun === true, generate: deps.generate, now, callTimeoutMs: deps.timeoutMs, runTimeoutMs: deps.runTimeoutMs, signal: deps.signal,
   });

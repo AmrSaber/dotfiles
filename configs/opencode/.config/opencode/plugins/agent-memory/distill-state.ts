@@ -1,6 +1,8 @@
 import type { Database } from "bun:sqlite";
+import { isOff, positiveNumber } from "./env";
 import { appendLog } from "./log";
 import { distillText } from "./log-text";
+import { DAY_MS } from "./time";
 
 export type DistillStatus = "ok" | "retry" | "failed" | "skipped";
 
@@ -16,12 +18,8 @@ export interface DistillState {
 
 // Delay before retry 1 to 5; the failure after the fifth retry parks the session as `failed`.
 export const BACKOFF_MS = [30_000, 120_000, 600_000, 3_600_000, 21_600_000];
-export const DAY_MS = 86_400_000;
 
-function maxAgeDays(): number {
-  const value = Number(process.env.AGENT_MEMORY_DISTILL_MAX_AGE_DAYS);
-  return Number.isFinite(value) && value > 0 ? value : 30;
-}
+const maxAgeDays = () => positiveNumber("AGENT_MEMORY_DISTILL_MAX_AGE_DAYS", 30);
 
 export function ensureState(db: Database, sessionId: string): DistillState {
   db.query("INSERT OR IGNORE INTO distill_state(session_id, last_seq, updated_at) VALUES (?, 0, ?)").run(sessionId, Date.now());
@@ -98,21 +96,9 @@ export function pendingSessions(db: Database, now: number, options: { all?: bool
   return rows.map((row) => ({ sessionId: row.session_id, pending: row.pending, oldestTs: row.oldest_ts }));
 }
 
-const DEFAULT_IDLE_MIN = 30;
-const DEFAULT_TURNS = 5;
+export const idleLimitMs = () => positiveNumber("AGENT_MEMORY_DISTILL_IDLE_MIN", 30) * 60_000;
 
-function positive(value: string | undefined, fallback: number): number {
-  const number = Number(value);
-  return Number.isFinite(number) && number > 0 ? number : fallback;
-}
-
-export function idleLimitMs(): number {
-  return positive(process.env.AGENT_MEMORY_DISTILL_IDLE_MIN, DEFAULT_IDLE_MIN) * 60_000;
-}
-
-export function turnLimit(): number {
-  return Math.floor(positive(process.env.AGENT_MEMORY_DISTILL_TURNS, DEFAULT_TURNS));
-}
+export const turnLimit = () => Math.floor(positiveNumber("AGENT_MEMORY_DISTILL_TURNS", 5));
 
 // User messages after the watermark, which count the turns that survive a restart.
 export function pendingTurns(db: Database, sessionId: string): number {
@@ -233,7 +219,7 @@ export function distillStatusLines(db: Database, ops: Database | undefined, now 
 }
 
 export function distillEnabled(): boolean {
-  return !["false", "0", "no"].includes(process.env.AGENT_MEMORY_DISTILL?.trim().toLowerCase() ?? "");
+  return !isOff("AGENT_MEMORY_DISTILL");
 }
 
 // One-time warning for the next model call, shared with the recall context hook. The text names where to look.

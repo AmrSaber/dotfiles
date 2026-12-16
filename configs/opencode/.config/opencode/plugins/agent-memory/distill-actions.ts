@@ -8,6 +8,7 @@ import { alreadyRecorded, checkChange, PREFERENCES, restatesPreference, type Kin
 import { logLine } from "./log";
 import { search } from "./search";
 import { expandIdentifiers } from "./text";
+import { isoDay, isoMinute } from "./time";
 
 const MAX_CHANGES = 4;
 const MAX_REMOVES = 2;
@@ -146,10 +147,10 @@ function searchMemoryAction(state: RunState, a: Record<string, any>): ActionOutc
   const lines: string[] = [];
   const base = { terms, excludeSession: state.sessionID, recallOnly: true };
   if (kinds.includes("episodes")) {
-    for (const hit of searchEpisodes(state.db, { ...base, limit: 4 })) lines.push(`- episode "${hit.episode?.title}" (${date(hit.ts)}, ${hit.sessionTitle ?? hit.sessionId}): ${clip(hit.snippet, 300)}`);
+    for (const hit of searchEpisodes(state.db, { ...base, limit: 4 })) lines.push(`- episode "${hit.episode?.title}" (${isoDay(hit.ts)}, ${hit.sessionTitle ?? hit.sessionId}): ${clip(hit.snippet, 300)}`);
   }
   if (kinds.includes("messages")) {
-    for (const hit of search(state.db, { ...base, limit: 5, perSessionCap: 2 })) lines.push(`- ${hit.role} ${date(hit.ts)} (${hit.sessionTitle ?? hit.sessionId}): ${clip(hit.snippet, 300)}`);
+    for (const hit of search(state.db, { ...base, limit: 5, perSessionCap: 2 })) lines.push(`- ${hit.role} ${isoDay(hit.ts)} (${hit.sessionTitle ?? hit.sessionId}): ${clip(hit.snippet, 300)}`);
   }
   return { observation: lines.length ? `${lines.join("\n")}\n(Other sessions: evidence only, never a source to cite.)` : "no matches.", label: `ok: ${lines.length}` };
 }
@@ -307,14 +308,12 @@ function applied(state: RunState, verdict: FactVerdict, observation: string, rem
 export function formatMessage(row: SessionRow, limit: number): string {
   const text = row.text.length > limit ? `${row.text.slice(0, limit)}… [clipped]` : row.text;
   const tools = row.tools.length ? `\n  tools called: ${[...new Set(row.tools.map((tool) => tool.name))].join(", ")}` : "";
-  return `[${row.id}] ${row.role} ${new Date(row.ts).toISOString().slice(0, 16).replace("T", " ")}:\n${text}${tools}`;
+  return `[${row.id}] ${row.role} ${isoMinute(row.ts)}:\n${text}${tools}`;
 }
 
 function termList(value: unknown): string[] {
   return (Array.isArray(value) ? value : []).filter((term): term is string => typeof term === "string" && !!term.trim()).map((term) => term.trim().slice(0, 80)).slice(0, 8);
 }
-
-const date = (ms: number) => new Date(ms).toISOString().slice(0, 10);
 
 export function clip(text: string, max: number): string {
   const flat = text.replace(/\s+/g, " ").trim();

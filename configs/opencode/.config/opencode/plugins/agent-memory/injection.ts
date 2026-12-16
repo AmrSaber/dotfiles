@@ -1,9 +1,11 @@
 import type { Database } from "bun:sqlite";
 import { join } from "node:path";
+import { isOff } from "./env";
 import { sha } from "./facts";
 import { appendLog } from "./log";
 import { recallText } from "./log-text";
 import type { Hit } from "./search";
+import { isoDay } from "./time";
 
 // One injected hit, as the ledger stores it.
 export interface StoredHit {
@@ -83,8 +85,8 @@ export function renderInjection(injection: Injection, factsRoot: string): { text
   }
   for (const hit of [...injection.episodes, ...injection.messages]) {
     const label = hit.episode
-      ? `episode [${day(hit.ts)}] "${oneLine(hit.episode.title)}" (${oneLine(hit.title)}, messageIds=${hit.episode.messageIds.slice(0, 3).join(",")}, sessionId=${hit.sessionId})`
-      : `[${day(hit.ts)}] ${hit.role} in "${hit.title}" (messageId=${hit.messageId}, sessionId=${hit.sessionId})`;
+      ? `episode [${isoDay(hit.ts)}] "${oneLine(hit.episode.title)}" (${oneLine(hit.title)}, messageIds=${hit.episode.messageIds.slice(0, 3).join(",")}, sessionId=${hit.sessionId})`
+      : `[${isoDay(hit.ts)}] ${hit.role} in "${hit.title}" (messageId=${hit.messageId}, sessionId=${hit.sessionId})`;
     lines.push(`${label}\n${neutralize(hit.snippet)}`);
   }
   if (injection.episodes.length || injection.messages.length) lines.push("Use memory_context/memory_get with a messageId for detail.");
@@ -98,10 +100,6 @@ export function renderInjection(injection: Injection, factsRoot: string): { text
 // new epoch, because the first copy is then gone from the history and the findings must be able to come back.
 export function injectionId(sessionId: string, epoch: number, ids: string[]): string {
   return `msg_${sha([sessionId, epoch, ...[...ids].sort()].join("\0")).slice(0, 26)}`;
-}
-
-function day(ts: number): string {
-  return new Date(ts).toISOString().slice(0, 10);
 }
 
 // Stored text must not close or fake the wrapper tag.
@@ -163,7 +161,7 @@ export function latencyStats(db: Database | undefined, sample = 500): LatencySta
 }
 
 export function recallEnabled(): boolean {
-  return !["false", "0", "no"].includes(process.env.AGENT_MEMORY_RECALL?.trim().toLowerCase() ?? "");
+  return !isOff("AGENT_MEMORY_RECALL");
 }
 
 export function recallStatusLines(db: Database | undefined): string[] {

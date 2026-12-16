@@ -66,7 +66,7 @@ Facts are Markdown files and are searched directly, with no database index. Each
 - `facts_search` greps the files. `facts_write` is the only write path: it needs a front-matter `description`, rejects text without a `[source: …, YYYY-MM-DD]` reference with an exact fix message, writes atomically under a lock. A repeated identical write is a no-op. `baseMtime` rejects a write to a file that changed since you read it.
 - Every write adds an `audit` row to the log table in `ops.db` (time, session, actor, kind, path, mode, hashes, short before and after excerpts in `data`). Read it with `cli.ts facts-log` or `cli.ts logs --kind audit`, or use `git diff` in the facts repository. Audit rows rotate with the other logs, so the facts repository is the lasting record.
 - Automatic recall also searches the facts. A fact hit is a pointer (`<path> › <heading>` and a short snippet) that tells the agent which file to open.
-- Facts catalogue and instructions are injected by default. `AGENT_MEMORY_FACTS=off` (or `0`, `no`) stops it. This replaced the `organic-facts` plugin.
+- Facts catalogue and instructions are injected by default. `AGENT_MEMORY_FACTS=off` stops it. This replaced the `organic-facts` plugin.
 
 ### Distiller
 
@@ -109,18 +109,19 @@ Nothing else is persisted outside these files and the Markdown facts.
 
 | Environment variable | Behavior |
 | --- | --- |
-| `AGENT_MEMORY_CAPTURE` | `false`, `0`, or `no` disables capture. Search tools stay available. |
+| `AGENT_MEMORY_CAPTURE` | `off`, `false`, `0` or `no` disables capture. The same four values turn off every on/off variable below. Search tools stay available. |
 | `AGENT_MEMORY_DIR` | Overrides `~/.agent-memory`. Tests and the CLI use it. |
-| `AGENT_MEMORY_FACTS` | `off`, `0` or `no` stops the facts catalogue and instructions from being injected. On by default. |
+| `AGENT_MEMORY_FACTS` | `off` stops the facts catalogue and instructions from being injected. On by default. |
 | `ORGANIC_FACTS_DIR` | Facts directory. Default `~/.agent-memory/facts`. |
-| `AGENT_MEMORY_RECALL` | `false`, `0`, or `no` turns automatic recall off for every session. Capture and tools stay on. |
+| `AGENT_MEMORY_RECALL` | Off turns automatic recall off for every session. Capture and tools stay on. |
 | `AGENT_MEMORY_LOG_RETENTION_DAYS` | Rotate log rows older than this many days away on every append. Default 180; `0` keeps everything. |
-| `AGENT_MEMORY_DISTILL` | `false`, `0`, or `no` turns the distiller off. |
-| `AGENT_MEMORY_DISTILL_CONTEXT` | `false`, `0`, or `no` removes the earlier-messages context from the distiller prompt. |
+| `AGENT_MEMORY_DISTILL` | Off turns the distiller off. |
+| `AGENT_MEMORY_DISTILL_CONTEXT` | Off removes the earlier-messages context from the distiller prompt. |
 | `AGENT_MEMORY_DISTILL_CONCURRENCY` | Distiller runs in flight per plugin instance. Default 2, at most 8. |
 | `AGENT_MEMORY_DISTILL_MAX_AGE_DAYS` | The sweep skips sessions whose last message is older. Default 30. |
 | `AGENT_MEMORY_DISTILL_TURNS` | Agent turns that start a distiller run. Default 5. |
 | `AGENT_MEMORY_DISTILL_IDLE_MIN` | Minutes without a turn end that start a distiller run. Default 30. |
+| `AGENT_MEMORY_SLOW_MS`, `AGENT_MEMORY_LIMIT_MS` | Recall run times (ms) above which the next model call gets a slowness warning. Defaults 5000 and 10000. |
 | `OC_FAST_MODEL` | Model for the recall worker and the distiller, as `providerID/modelID` or a bare model ID (provider `amazon-bedrock`). Default `amazon-bedrock/global.anthropic.claude-haiku-5-5`. |
 
 ### How capture works
@@ -179,7 +180,7 @@ The `context` hook also adds a static `## Agent memory` instruction section to t
 
 **Opt-out.** `/memory off`, `/memory on`, `/memory status`, or `/memory` alone to toggle. The flag lives in the `session_flags` table, so it survives restarts. Off stops recall; messages already in the history stay. Capture and the tools stay on. A subagent follows its parent's flag unless it has its own. The command answers through a synthetic message that starts no model turn.
 
-**Latency policy.** The run time (`duration_ms` in the log row) is the time from the trigger to the message being ready, without the time it waited for a safe moment. From 1,000 to 2,000 ms, the next model call gets a `<memory-warning>` telling the agent to mention the slowness once. Above 2,000 ms the warning is stronger. Each severity shows once per session. Three failures in a row (model error, unparseable reply, failed send) stage a one-time warning that points to `cli.ts logs --level error` and `cli.ts doctor`. The worker itself times out after 15 s.
+**Latency policy.** The run time (`duration_ms` in the log row) is the time from the trigger to the message being ready, without the time it waited for a safe moment. From 5,000 to 10,000 ms (`AGENT_MEMORY_SLOW_MS`, `AGENT_MEMORY_LIMIT_MS`), the next model call gets a `<memory-warning>` telling the agent to mention the slowness once. Above 10,000 ms the warning is stronger. Each severity shows once per session. Three failures in a row (model error, unparseable reply, failed send) stage a one-time warning that points to `cli.ts logs --level error` and `cli.ts doctor`. The worker itself times out after 15 s.
 
 **Recall log rows.** Every worker run adds one `recall` row (`ts` is the trigger time, `duration_ms` the run time, `ref` the prompt message id). Its `data` holds the trigger, `haikuMs`, `searchMs`, `landedAt`, `skippedReason` (`haiku_skip`, `no_hits`, `already_shown`, `below_cutoff`, `superseded`, and the gate reasons), `query` (terms, `fetched`, `fresh` after the ledger, `passed` per kind, `ledgerSize`, `deferredMs`, `delivery`), `hitIds`, `injectedChars`, `landedBeforeTurnEnd` and `error`. `memory_status` and `cli.ts injections` summarize them.
 

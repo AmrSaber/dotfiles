@@ -6,6 +6,7 @@ import { factsDirectory, searchFacts } from "./facts";
 import { writeFact } from "./facts-write";
 import { recallStatusLines } from "./injection";
 import { opsReader, opsStatusLine } from "./ops-db";
+import { isoMinute } from "./time";
 import { context, getMessage, listSessions, parseTime, search, status, type StoredMessage } from "./search";
 
 const MAX_OUTPUT_CHARS = 12_000;
@@ -79,9 +80,9 @@ function definitions(): Array<{
         const hits = [...episodes, ...messages];
         if (!hits.length) return "No matches. Try fewer or different keywords, drop includeAll, or add a * prefix.";
         const lines = hits.map((hit, index) => hit.episode
-          ? `${index + 1}. [${date(hit.ts)}] episode "${hit.episode.title}" in "${hit.sessionTitle ?? "untitled"}"\n` +
+          ? `${index + 1}. [${isoMinute(hit.ts)}] episode "${hit.episode.title}" in "${hit.sessionTitle ?? "untitled"}"\n` +
             `   sessionId=${hit.sessionId} sourceMessageIds=${hit.episode.messageIds.join(",") || "-"} score=${hit.score.toFixed(2)}\n   ${hit.snippet}`
-          : `${index + 1}. [${date(hit.ts)}] ${hit.role} in "${hit.sessionTitle ?? "untitled"}"\n` +
+          : `${index + 1}. [${isoMinute(hit.ts)}] ${hit.role} in "${hit.sessionTitle ?? "untitled"}"\n` +
             `   messageId=${hit.messageId} sessionId=${hit.sessionId} score=${hit.score.toFixed(2)}\n   ${hit.snippet}`);
         return `${UNTRUSTED}\n\n${lines.join("\n")}`;
       }),
@@ -151,7 +152,7 @@ function definitions(): Array<{
         const sessions = listSessions(db, { ...input, since: parseTime(input.since), before: parseTime(input.before) });
         if (!sessions.length) return "No sessions match.";
         return `${UNTRUSTED}\n\n` + sessions.map((s) =>
-          `- ${s.id} "${s.title ?? "untitled"}" ${s.directory ?? ""} (${s.messages} messages, ${date(s.firstTs)} to ${date(s.lastTs)})${s.parentId ? ` subagent of ${s.parentId}` : ""}`).join("\n");
+          `- ${s.id} "${s.title ?? "untitled"}" ${s.directory ?? ""} (${s.messages} messages, ${isoMinute(s.firstTs)} to ${isoMinute(s.lastTs)})${s.parentId ? ` subagent of ${s.parentId}` : ""}`).join("\n");
       }),
     },
     {
@@ -163,7 +164,7 @@ function definitions(): Array<{
         const s = status(db);
         const lines = [
           `schema v${s.schemaVersion}, ${s.sessions} sessions, ${s.messages} messages, ${(s.dbBytes / 1_048_576).toFixed(1)} MiB`,
-          `range: ${s.firstMessageTs ? date(s.firstMessageTs) : "-"} to ${s.lastMessageTs ? date(s.lastMessageTs) : "-"}`,
+          `range: ${s.firstMessageTs ? isoMinute(s.firstMessageTs) : "-"} to ${s.lastMessageTs ? isoMinute(s.lastMessageTs) : "-"}`,
           `last capture: ${s.lastCaptureAt ?? "never"}`,
           `last error: ${s.lastError ?? "none"}`,
           ...recallStatusLines(ops),
@@ -262,9 +263,5 @@ function cap(text: string): string {
 function formatMessage(message: StoredMessage, highlight: boolean, maxChars?: number): string {
   const text = maxChars && message.text.length > maxChars ? `${message.text.slice(0, maxChars)}… [truncated, use memory_get]` : message.text;
   const tools = message.tools.length ? `\n  tools: ${message.tools.map((t) => (t.summary ? `${t.name}(${t.summary})` : t.name)).join("; ")}` : "";
-  return `${highlight ? ">>" : "--"} #${message.seq} [${date(message.ts)}] ${message.role} messageId=${message.id}\n${text}${tools}`;
-}
-
-function date(ms: number): string {
-  return new Date(ms).toISOString().slice(0, 16).replace("T", " ");
+  return `${highlight ? ">>" : "--"} #${message.seq} [${isoMinute(message.ts)}] ${message.role} messageId=${message.id}\n${text}${tools}`;
 }
