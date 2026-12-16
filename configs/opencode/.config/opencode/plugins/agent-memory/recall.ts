@@ -11,7 +11,7 @@ import { subscribeEvents, type ActivityType, type TurnEndType } from "./events";
 import { readFlag, writeFlag } from "./flags";
 import { gateReason, stripSlackPrefix } from "./gate";
 import { buildPrompt, generateText, parseRecallJson, type HistoryMessage, type LedgerEntry } from "./haiku";
-import { injectionId, insertRun, recallEnabled, renderInjection, type RunRecord, type StoredHit } from "./injection";
+import { injectionId, insertRun, parseInjectedIds, recallEnabled, renderInjection, type RunRecord, type StoredHit } from "./injection";
 import { ledgerEntries, ledgerEpoch, pruneLedger, recordInjection, resetLedger } from "./ledger";
 import { logLine } from "./log";
 import { resolveFastModel } from "./model";
@@ -59,6 +59,8 @@ interface SessionState {
   turnEnds: number;
   recent?: HistoryMessage[];
   legacyEntryCleared: boolean;
+  // A compaction started and the ledger has not been rebuilt from the history yet.
+  compacted: boolean;
   // From the event stream: whether a turn is running, and how many tool calls are in flight.
   running: boolean;
   tools: number;
@@ -192,6 +194,7 @@ export async function registerRecall(ctx: Plugin.Context, options: RecallOptions
     const message = stripSlackPrefix(job.text);
 
     void clearLegacyEntry(sessionID, state);
+    await rebuildLedger(sessionID, state);
     const ledger = ledgerFor(sessionID);
     const haikuStart = now();
     const signal = AbortSignal.any([job.controller.signal, AbortSignal.timeout(timeoutMs)]);
@@ -284,11 +287,30 @@ export async function registerRecall(ctx: Plugin.Context, options: RecallOptions
     }
   }
 
+  // The hook runs before the history is summarised, so only mark the session; the next run rebuilds the ledger.
   function onCompaction(sessionID: string) {
+    stateFor(sessionID).compacted = true;
+  }
+
+  // A compaction keeps the tail of the history. A ledger entry stays only while a recall message that holds its item
+  // is still there; a summarised message no longer parses, so its items count as gone and may come back. When the
+  // history cannot be read, the whole ledger goes.
+  async function rebuildLedger(sessionID: string, state: SessionState) {
+    if (!state.compacted) return;
+    state.compacted = false;
+    const survivors = new Set<string>();
     try {
-      resetLedger(writer(), sessionID, now());
+      for (const message of (await ctx.session.context({ sessionID })) as any[]) {
+        for (const id of parseInjectedIds(String(message.text ?? ""))) survivors.add(id);
+      }
     } catch (error) {
-      logLine("ERROR", `compaction hook failed: ${String(error)}`);
+      survivors.clear();
+      logLine("ERROR", `ledger rebuild: reading the history of ${sessionID} failed, the ledger is cleared: ${String(error)}`);
+    }
+    try {
+      resetLedger(writer(), sessionID, now(), survivors);
+    } catch (error) {
+      logLine("ERROR", `ledger rebuild failed: ${String(error)}`);
     }
   }
 
@@ -380,7 +402,7 @@ export async function registerRecall(ctx: Plugin.Context, options: RecallOptions
   function stateFor(sessionID: string): SessionState {
     const known = states.get(sessionID);
     if (known) return known;
-    const state: SessionState = { turnEnds: 0, slowLevel: 0, legacyEntryCleared: false, running: false, tools: 0, waiters: [], failures: 0, failureReported: false, parentReady: Promise.resolve() };
+    const state: SessionState = { turnEnds: 0, slowLevel: 0, legacyEntryCleared: false, compacted: false, running: false, tools: 0, waiters: [], failures: 0, failureReported: false, parentReady: Promise.resolve() };
     states.set(sessionID, state);
     // A subagent follows its parent's flag, so look the parent up once.
     state.parentReady = Promise.resolve(ctx.session.get({ sessionID }))

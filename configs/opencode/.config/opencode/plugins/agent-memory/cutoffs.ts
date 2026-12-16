@@ -1,7 +1,7 @@
 import { EPISODE_BOOST } from "./episodes";
 import type { FactHit } from "./facts";
 import type { LedgerEntry } from "./haiku";
-import { dedupeByText, textKey, toStored, type StoredHit } from "./injection";
+import { toStored, type StoredHit } from "./injection";
 import type { Hit } from "./search";
 
 // How the cutoffs were calibrated: 136 real prompts, Haiku's query terms (6 per prompt for 127 of them), candidates
@@ -41,13 +41,13 @@ export interface Selection {
 
 const FACT_SNIPPET_CHARS = 160;
 
-// Each kind is judged on its own. The ledger comes first, so a hit the session already holds never takes a cap slot.
+// Each kind is judged on its own. The ledger comes first, so a hit the session already holds never takes a cap slot. Similar hits are not merged: overlapping episodes or facts are acceptable.
 export function selectInjection(pool: Pool, ledger: LedgerEntry[], termCount: number, cutoffs: Cutoffs = RECALL_CUTOFFS): Selection {
-  const seen = { ids: new Set(ledger.map((entry) => entry.id)), texts: new Set(ledger.map(textKey)) };
-  const isNew = (hit: { messageId: string; snippet: string }) => !seen.ids.has(hit.messageId) && !seen.texts.has(textKey(hit));
+  const held = new Set(ledger.map((entry) => entry.id));
+  const isNew = (hit: { messageId: string }) => !held.has(hit.messageId);
 
-  const episodes = dedupeByText(pool.episodes.filter(isNew)).sort((a, b) => a.score - b.score);
-  const facts = dedupeByText(factHits(pool.facts).filter(isNew));
+  const episodes = pool.episodes.filter(isNew).sort((a, b) => a.score - b.score);
+  const facts = factHits(pool.facts).filter(isNew);
 
   const episodeLimit = -cutoffs.episodes.perTermBm25 * termCount;
   return {
@@ -59,12 +59,13 @@ export function selectInjection(pool: Pool, ledger: LedgerEntry[], termCount: nu
   };
 }
 
-// A fact is identified by file and heading, because the chunk number shifts whenever the file changes.
-// Only the best chunk of a heading counts. Input comes best first.
+// A fact is identified by its file path: once a file is in the session, the agent opens it to read the rest, so no other
+// paragraph of it is injected. Only the best chunk of a file counts, and its heading tells the agent where to look.
+// Input comes best first.
 function factHits(hits: FactHit[]): Array<Hit & { matched: number }> {
   const best = new Map<string, Hit & { matched: number }>();
   for (const hit of hits) {
-    const id = `fact:${hit.path}#${hit.heading}`;
+    const id = `fact:${hit.path}`;
     if (best.has(id)) continue;
     best.set(id, {
       messageId: id, sessionId: "", sessionTitle: hit.heading || hit.path, ts: hit.mtime, role: "fact",

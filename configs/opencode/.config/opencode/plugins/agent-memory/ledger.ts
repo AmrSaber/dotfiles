@@ -29,14 +29,20 @@ export function recordInjection(db: Database, sessionId: string, epoch: number, 
   }).immediate();
 }
 
-// The history is summarised, so what was injected is gone from the model's view and may be sent again.
-export function resetLedger(db: Database, sessionId: string, now: number) {
+// A compaction summarises the history, so what was injected may be gone from the model's view and may be sent again.
+// The entries in `keep` are still visible (their recall message survived): they stay, in the new epoch. The new epoch
+// gives the findings that come back a new message id.
+export function resetLedger(db: Database, sessionId: string, now: number, keep: ReadonlySet<string> = new Set()) {
   db.transaction(() => {
-    db.query("DELETE FROM ledger WHERE session_id = ?").run(sessionId);
     db.query(`
       INSERT INTO ledger_epoch(session_id, epoch, updated_at) VALUES (?, 1, ?)
       ON CONFLICT(session_id) DO UPDATE SET epoch = epoch + 1, updated_at = excluded.updated_at
     `).run(sessionId, now);
+    const epoch = ledgerEpoch(db, sessionId);
+    for (const entry of ledgerEntries(db, sessionId)) {
+      if (!keep.has(entry.id)) db.query("DELETE FROM ledger WHERE session_id = ? AND item_id = ?").run(sessionId, entry.id);
+    }
+    db.query("UPDATE ledger SET epoch = ? WHERE session_id = ?").run(epoch, sessionId);
   }).immediate();
 }
 
