@@ -8,6 +8,5 @@ export function dataDir(): string {
 
 export const dbPath = () => join(dataDir(), "memory.db");
 export const opsDbPath = () => join(dataDir(), "ops.db");
-export const logPath = () => join(dataDir(), "agent-memory.log");
+export const dbErrorsPath = () => join(dataDir(), "db-errors.log");
 export const factsLockPath = () => join(dataDir(), "locks", "facts-write.lock");
-export const factsWriteLogPath = () => join(dataDir(), "facts-writes.log");

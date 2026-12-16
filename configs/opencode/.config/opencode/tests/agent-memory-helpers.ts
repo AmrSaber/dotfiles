@@ -1,5 +1,7 @@
 import { afterEach, beforeEach } from "bun:test";
 import { mkdtemp, rm } from "node:fs/promises";
+import { queryLogs, type LogRow } from "../plugins/agent-memory/log";
+import { opsReader } from "../plugins/agent-memory/ops-db";
 import { join } from "node:path";
 
 // Every test gets its own data directory, so nothing touches a real ~/.agent-memory.
@@ -22,3 +24,18 @@ export function useScratchDir(): { dir: () => string } {
   });
   return { dir: () => dir };
 }
+
+// The log rows of one kind, oldest first, read through a separate connection like the CLI does.
+export function logRowsOf(kind: string): LogRow[] {
+  const ops = opsReader();
+  try {
+    return ops ? queryLogs(ops, { kind, limit: 1000 }).reverse() : [];
+  } finally {
+    ops?.close();
+  }
+}
+
+export const auditEntries = () => logRowsOf("audit").map((row) => row.data);
+
+// The diag rows as `LEVEL text` lines, the way the plugin's own messages read.
+export const diagLines = () => logRowsOf("diag").map((row) => `${row.level.toUpperCase()} ${row.text}`);

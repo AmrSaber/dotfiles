@@ -7,16 +7,15 @@ import { backfillFromOpencode, backfillFromPalace, defaultOpencodeDb, defaultPal
 import { openDb, reindex, schemaVersion, SCHEMA_VERSION } from "./db";
 import { dbPath } from "./paths";
 import { context, getMessage, listSessions, parseTime, search, status } from "./search";
-import { lastError } from "./log";
+import { lastDbError } from "./db-errors";
+import { lastError, queryLogs } from "./log";
 import { latencyStats, recentRuns } from "./injection";
 import { distillSession, type SessionResult } from "./distill";
 import { distillSummary, pendingSessions } from "./distill-state";
-import { closeOps, openOpsDb, OPS_SCHEMA_VERSION, opsReader, opsSchemaVersion, opsStatus, pruneOps, retentionDays } from "./ops-db";
+import { closeOps, openOpsDb, OPS_SCHEMA_VERSION, opsReader, opsSchemaVersion, opsStatus, retentionDays } from "./ops-db";
 import { listEpisodes } from "./episodes";
 import { factsDirectory } from "./facts";
-import { factsWriteLogPath } from "./paths";
 import { generateViaCli } from "./haiku";
-import { readFileSync } from "node:fs";
 
 const HELP = `agent-memory CLI
 
@@ -29,12 +28,13 @@ const HELP = `agent-memory CLI
   backfill --from-opencode [--source PATH] | --from-palace [--source PATH]   (both flags allowed)
   backup <dest>
   injections [--limit N] [--json]   recent recall runs and latency stats
-  ops status [--json]   row counts, oldest and newest row and file size of ops.db (the run logs)
-  ops prune [--days N]   delete run-log rows older than N days (default: AGENT_MEMORY_OPS_RETENTION_DAYS or 90; 0 keeps all)
+  logs [--kind recall|distill|audit|diag] [--level info|warn|error] [--session ID] [--since 2d] [--search TEXT] [--limit N] [--json]   the latest log rows, oldest first
+  ops status [--json]   rows per kind, oldest and newest row and file size of ops.db (the logs)
+  ops prune [--days N]   delete log rows older than N days (default: AGENT_MEMORY_LOG_RETENTION_DAYS or 180; 0 keeps all)
   distill [--session ID] [--all-pending] [--dry-run [--from-seq N] [--to-seq N]] [--force]   run the distiller agent (dry-run reads for real and reports what it would change, writes nothing; the seq range picks the messages)
   distill-trace --session ID [--limit N] [--json]   the steps, actions and outcomes of the last distiller runs of a session
   episodes [--session ID] [--limit N] [--json]
-  facts-log [--limit N] [--json]   recent automatic and manual fact writes
+  facts-log [--limit N] [--json]   recent automatic and manual fact writes (the audit rows of the log)
   reindex
   doctor [--json]
 
@@ -47,6 +47,7 @@ const options = {
   limit: { type: "string" }, days: { type: "string" }, offset: { type: "string" }, cap: { type: "string" }, length: { type: "string" },
   direction: { type: "string" }, count: { type: "string" },
   "dry-run": { type: "boolean" }, "from-seq": { type: "string" }, "to-seq": { type: "string" }, "all-pending": { type: "boolean" }, force: { type: "boolean" },
+  kind: { type: "string" }, level: { type: "string" }, search: { type: "string" },
   "from-opencode": { type: "boolean" }, "from-palace": { type: "boolean" }, source: { type: "string" },
 } as const;
 
@@ -122,12 +123,13 @@ async function main() {
       const stats = latencyStats(db);
       out({ stats, rows }, () => [
         `latency over ${stats.runs} landed LLM runs: avg ${stats.avgMs} ms, p95 ${stats.p95Ms} ms, <1s ${stats.under1s}, 1-2s ${stats.between1and2s}, >2s ${stats.over2s}, landed before turn end ${stats.landedBeforeTurnEndPct ?? "-"}%`,
-        ...rows.map((r) => `#${r.id} ${iso(r.started_at)} ${r.trigger.padEnd(8)} total=${r.total_ms ?? "-"}ms haiku=${r.haiku_ms ?? "-"} search=${r.search_ms ?? "-"} ` +
-          `injected=${r.hit_ids_json ? JSON.parse(r.hit_ids_json).length : 0} ` +
-          `${r.skipped_reason ? `skipped=${r.skipped_reason} ` : ""}${r.error ? `error=${r.error.slice(0, 80)}` : ""}`.trimEnd()),
+        ...rows.map((r) => `#${r.id} ${iso(r.startedAt)} ${r.trigger.padEnd(8)} total=${r.totalMs ?? "-"}ms haiku=${r.haikuMs ?? "-"} search=${r.searchMs ?? "-"} ` +
+          `injected=${r.hitIds?.length ?? 0} ` +
+          `${r.skippedReason ? `skipped=${r.skippedReason} ` : ""}${r.error ? `error=${r.error.slice(0, 80)}` : ""}`.trimEnd()),
       ].join("\n"));
       return;
     }
+    case "logs": return runLogs(path, values, out);
     case "ops": return runOps(path, rest[0], num(values.days), values.json ?? false);
     case "distill": return runDistill(path, values);
     case "distill-trace": return runDistillTrace(path, values.session?.[0], num(values.limit) ?? 1, values.json ?? false);
@@ -137,7 +139,7 @@ async function main() {
       return;
     }
     case "facts-log": {
-      const lines = readFactsLog(num(values.limit) ?? 20);
+      const lines = readFactsLog(opsPathFor(path), num(values.limit) ?? 20);
       out(lines, () => lines.map((e) => `${e.ts} ${e.actor} ${e.kind} ${e.mode}${e.paragraph ? ` ¶${e.paragraph}` : ""} ${e.path} session=${e.sessionId ?? "-"}${e.reason ? ` reason: ${e.reason}` : ""}\n${e.before ? `  - ${String(e.before).replace(/\s+/g, " ").slice(0, 200)}\n` : ""}  + ${String(e.after).replace(/\s+/g, " ").slice(0, 200)}`).join("\n"));
       return;
     }
@@ -148,6 +150,18 @@ async function main() {
   }
 }
 
+function runLogs(path: string, values: { kind?: string; level?: string; session?: string[]; since?: string; search?: string; limit?: string; json?: boolean }, out: (value: unknown, text: () => string) => void) {
+  const ops = opsReader(opsPathFor(path));
+  if (!ops) return fail(`ops database not found or unreadable: ${opsPathFor(path)}`);
+  try {
+    const rows = queryLogs(ops, { kind: values.kind, level: values.level, sessionId: values.session?.[0], since: parseTime(values.since), search: values.search, limit: values.limit === undefined ? undefined : Number(values.limit) }).reverse();
+    out(rows, () => rows.map((row) => `${new Date(row.ts).toISOString().slice(0, 19).replace("T", " ")} ${row.kind.padEnd(7)} ${row.level.padEnd(5)}` +
+      `${row.sessionId ? ` ${row.sessionId}` : ""}${row.ref ? ` [${row.ref}]` : ""}${row.durationMs === null ? "" : ` ${row.durationMs}ms`} ${row.text ?? ""}`).join("\n"));
+  } finally {
+    ops.close();
+  }
+}
+
 function runOps(path: string, action: string | undefined, days: number | undefined, json: boolean) {
   const opsPath = opsPathFor(path);
   if (action === "status") {
@@ -155,22 +169,25 @@ function runOps(path: string, action: string | undefined, days: number | undefin
     if (!db) return fail(`ops database not found or unreadable: ${opsPath}`);
     const info = opsStatus(db, opsPath);
     db.close();
-    const when = (ms: number | null) => (ms === null ? "-" : iso(ms));
     console.log(json ? JSON.stringify(info, null, 2) : [
       `${info.path}: schema v${info.schemaVersion}, ${(info.bytes / 1_048_576).toFixed(2)} MiB, retention ${info.retentionDays ? `${info.retentionDays} days` : "off"}`,
-      ...Object.entries(info.tables).map(([name, t]) => `${name}: ${t.rows} rows, oldest ${when(t.oldest)}, newest ${when(t.newest)}`),
+      ...Object.entries(info.kinds).map(([kind, k]) => `${kind}: ${k.rows} rows, oldest ${iso(k.oldest)}, newest ${iso(k.newest)}`),
     ].join("\n"));
     return;
   }
   if (action === "prune") {
     if (days !== undefined && !(days >= 0)) return fail("--days must be a number of 0 or more");
     if (!existsSync(opsPath)) return fail(`ops database not found: ${opsPath}`);
-    const db = openOpsDb(opsPath);
-    const result = pruneOps(db, { days });
-    db.close();
     const used = days ?? retentionDays();
-    console.log(json ? JSON.stringify({ days: used, ...result }, null, 2)
-      : used > 0 ? `deleted ${result.injection} injection_log and ${result.distill} distill_log rows older than ${used} days${result.vacuumed ? " (vacuumed)" : ""}`
+    const db = openOpsDb(opsPath);
+    const deleted = used > 0 ? db.query("DELETE FROM log WHERE ts < ?").run(Date.now() - used * 86_400_000).changes : 0;
+    // Rotation on append reuses freed pages, so the file only shrinks here.
+    if (deleted) {
+      try { db.run("VACUUM"); } catch (error) { console.error(`vacuum skipped: ${String(error)}`); }
+    }
+    db.close();
+    console.log(json ? JSON.stringify({ days: used, deleted }, null, 2)
+      : used > 0 ? `deleted ${deleted} log rows older than ${used} days`
       : "retention is off (0 days): nothing deleted");
     return;
   }
@@ -211,14 +228,15 @@ function runDistillTrace(path: string, sessionId: string | undefined, limit: num
   if (!sessionId) return fail("choose --session ID");
   const ops = opsReader(opsPathFor(path));
   if (!ops) return fail(`ops database not found or unreadable: ${opsPathFor(path)}`);
-  const rows = ops.query("SELECT * FROM distill_log WHERE session_id = ? ORDER BY id DESC LIMIT ?").all(sessionId, limit) as any[];
+  const rows = queryLogs(ops, { kind: "distill", sessionId, limit });
   ops.close();
   if (!rows.length) return fail(`no distiller runs logged for ${sessionId}`);
-  if (json) return console.log(JSON.stringify(rows.map((row) => ({ ...row, trace: row.trace_json ? JSON.parse(row.trace_json) : null })), null, 2));
+  if (json) return console.log(JSON.stringify(rows, null, 2));
   for (const row of rows) {
-    console.log(`run #${row.id} ${iso(row.started_at)} seq ${row.from_seq}-${row.to_seq}: ${row.steps ?? "?"} steps, ${row.model_calls ?? "?"} model calls, ${row.ms ?? "?"} ms, ` +
-      `episodes ${row.episodes_n}, facts written ${row.facts_written_n} replaced ${row.replaced_n ?? 0} removed ${row.removed_n ?? 0} rejected ${row.facts_rejected_n}${row.error ? `, error: ${row.error}` : ""}`);
-    for (const step of row.trace_json ? JSON.parse(row.trace_json) : []) {
+    const d = row.data;
+    console.log(`run #${row.id} ${iso(row.ts)} seq ${d.fromSeq}-${d.toSeq}: ${d.steps ?? "?"} steps, ${d.modelCalls ?? "?"} model calls, ${row.durationMs ?? "?"} ms, ` +
+      `episodes ${d.episodes}, facts written ${d.factsWritten} replaced ${d.replaced ?? 0} removed ${d.removed ?? 0} rejected ${d.factsRejected}${d.error ? `, error: ${d.error}` : ""}`);
+    for (const step of Array.isArray(d.trace) ? d.trace : []) {
       if (step.truncated) { console.log("  … trace truncated"); continue; }
       console.log(`  step ${step.s}`);
       for (const a of step.a) console.log(`    ${a.t}${a.p ? ` ${a.p}` : ""}${a.n ? ` ¶${a.n}` : ""}${a.q ? ` "${a.q}"` : ""}: ${a.o}${a.x ? `\n      ${a.x}` : ""}`);
@@ -226,11 +244,14 @@ function runDistillTrace(path: string, sessionId: string | undefined, limit: num
   }
 }
 
-function readFactsLog(limit: number): any[] {
+function readFactsLog(opsPath: string, limit: number): any[] {
+  const ops = opsReader(opsPath);
   try {
-    return readFileSync(factsWriteLogPath(), "utf8").split("\n").filter(Boolean).slice(-limit).map((line) => JSON.parse(line));
+    return ops ? queryLogs(ops, { kind: "audit", limit }).reverse().map((row) => row.data) : [];
   } catch {
     return [];
+  } finally {
+    ops?.close();
   }
 }
 
@@ -290,6 +311,8 @@ function doctor(path: string, json: boolean) {
   ops?.close();
   const error = lastError();
   checks.push({ name: "last logged error", ok: !error, detail: error ?? "none" });
+  const fallback = lastDbError();
+  checks.push({ name: "db-errors.log", ok: !fallback || Date.now() - fallback.at > 7 * 86_400_000, detail: fallback ? `${fallback.line} (log writes failed; the file is the fallback)` : "none" });
   if (json) console.log(JSON.stringify(checks, null, 2));
   else for (const check of checks) console.log(`${check.ok ? "ok  " : "FAIL"} ${check.name}: ${check.detail}`);
   if (checks.some((check) => !check.ok && check.name !== "last logged error")) process.exitCode = 1;
@@ -301,9 +324,9 @@ function opsCheck(ops: ReturnType<typeof opsReader>, path: string) {
   try {
     const integrity = (ops.query("PRAGMA integrity_check").all() as Array<{ integrity_check: string }>).map((r) => r.integrity_check).join(", ");
     const version = opsSchemaVersion(ops);
-    const rows = (table: string) => (ops.query(`SELECT COUNT(*) AS n FROM ${table}`).get() as { n: number }).n;
     const ok = integrity === "ok" && version === OPS_SCHEMA_VERSION;
-    return { name, ok, detail: `integrity ${integrity}, schema ${version} (expected ${OPS_SCHEMA_VERSION}), ${rows("injection_log")} injection_log + ${rows("distill_log")} distill_log rows` };
+    const kinds = Object.entries(opsStatus(ops, path).kinds).map(([kind, k]) => `${k.rows} ${kind}`).join(" + ");
+    return { name, ok, detail: `integrity ${integrity}, schema ${version} (expected ${OPS_SCHEMA_VERSION}), ${kinds || "no"} log rows` };
   } catch (error) {
     return { name, ok: false, detail: String(error) };
   }

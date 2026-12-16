@@ -1,5 +1,6 @@
 import type { Database } from "bun:sqlite";
-import { writeOps } from "./ops-db";
+import { appendLog } from "./log";
+import { distillText } from "./log-text";
 
 export type DistillStatus = "ok" | "retry" | "failed" | "skipped";
 
@@ -141,28 +142,6 @@ export function dueSessions(db: Database, now: number, limits: { idleMs: number;
   return rows.map((row) => ({ sessionId: row.session_id, pending: row.pending, oldestTs: row.oldest_ts }));
 }
 
-export interface DistillLogRow {
-  id: number;
-  session_id: string;
-  from_seq: number | null;
-  to_seq: number | null;
-  started_at: number;
-  ms: number | null;
-  haiku_ms: number | null;
-  episodes_n: number;
-  facts_written_n: number;
-  facts_rejected_n: number;
-  facts_by_kind_json: string | null;
-  rejections_json: string | null;
-  error: string | null;
-  steps: number | null;
-  model_calls: number | null;
-  actions_json: string | null;
-  replaced_n: number;
-  removed_n: number;
-  trace_json: string | null;
-}
-
 export interface DistillLogInput {
   sessionId: string;
   fromSeq: number | null;
@@ -184,20 +163,22 @@ export interface DistillLogInput {
   trace?: string | null;
 }
 
-// A failed log write is logged and swallowed: it must never fail a distill run.
 export function insertLog(row: DistillLogInput) {
-  writeOps("distill_log write", (db) => db.query(`
-    INSERT INTO distill_log(session_id, from_seq, to_seq, started_at, ms, haiku_ms, episodes_n, facts_written_n, facts_rejected_n,
-      facts_by_kind_json, rejections_json, error, steps, model_calls, actions_json, replaced_n, removed_n, trace_json)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-  `).run(row.sessionId, row.fromSeq, row.toSeq, row.startedAt, row.ms, row.haikuMs, row.episodes, row.factsWritten, row.factsRejected,
-    JSON.stringify(row.factsByKind), JSON.stringify(row.rejections), row.error, row.steps ?? null, row.modelCalls ?? null,
-    row.actions ? JSON.stringify(row.actions) : null, row.replaced ?? 0, row.removed ?? 0, row.trace ?? null));
+  const { sessionId, startedAt, ms, ...rest } = row;
+  const trace = rest.trace ? parseTrace(rest.trace) : null;
+  appendLog({
+    kind: "distill", level: row.error ? "error" : "info", ts: startedAt, sessionId, ref: `${row.fromSeq ?? "?"}-${row.toSeq ?? "?"}`, durationMs: ms,
+    text: distillText(row), data: { ...rest, trace },
+  });
 }
 
-export function recentLog(db: Database | undefined, limit: number): DistillLogRow[] {
-  if (!db || !hasTable(db, "distill_log")) return [];
-  return db.query("SELECT * FROM distill_log ORDER BY id DESC LIMIT ?").all(limit) as DistillLogRow[];
+// The trace is a JSON string; keep it as JSON in the row, and as text when it is not.
+function parseTrace(trace: string): unknown {
+  try {
+    return JSON.parse(trace);
+  } catch {
+    return trace;
+  }
 }
 
 export interface DistillSummary {
@@ -218,9 +199,11 @@ export function distillSummary(db: Database, ops: Database | undefined, now = Da
     return { backlog: 0, retrying: 0, failed: [], episodes: 0, factsWrittenWeek: 0, factsReplacedWeek: 0, factsRemovedWeek: 0, factsRejectedWeek: 0, lastErrors: [] };
   }
   const one = (sql: string, ...params: number[]) => (db.query(sql).get(...params) as { n: number | null }).n ?? 0;
-  const logged = ops && hasTable(ops, "distill_log") ? ops : undefined;
+  const logged = ops && hasTable(ops, "log") ? ops : undefined;
   const week = (logged?.query(`
-    SELECT SUM(facts_written_n) AS written, SUM(facts_rejected_n) AS rejected, SUM(replaced_n) AS replaced, SUM(removed_n) AS removed FROM distill_log WHERE started_at >= ?
+    SELECT SUM(json_extract(data, '$.factsWritten')) AS written, SUM(json_extract(data, '$.factsRejected')) AS rejected,
+           SUM(json_extract(data, '$.replaced')) AS replaced, SUM(json_extract(data, '$.removed')) AS removed
+    FROM log WHERE kind = 'distill' AND ts >= ?
   `).get(now - 7 * DAY_MS) ?? {}) as { written?: number | null; rejected?: number | null; replaced?: number | null; removed?: number | null };
   return {
     backlog: pendingSessions(db, now, { all: true }).length,
@@ -232,8 +215,8 @@ export function distillSummary(db: Database, ops: Database | undefined, now = Da
     factsReplacedWeek: week.replaced ?? 0,
     factsRemovedWeek: week.removed ?? 0,
     factsRejectedWeek: week.rejected ?? 0,
-    lastErrors: ((logged?.query("SELECT started_at, session_id, error FROM distill_log WHERE error IS NOT NULL ORDER BY id DESC LIMIT 3").all() ?? []) as any[])
-      .map((row) => ({ at: row.started_at, sessionId: row.session_id, error: row.error })),
+    lastErrors: ((logged?.query("SELECT ts, session_id, json_extract(data, '$.error') AS error FROM log WHERE kind = 'distill' AND level = 'error' ORDER BY ts DESC, id DESC LIMIT 3").all() ?? []) as any[])
+      .map((row) => ({ at: row.ts, sessionId: row.session_id, error: row.error })),
   };
 }
 
@@ -262,7 +245,7 @@ export function stageDistillWarning(sessionId: string, error: string, cliPath: s
   warned = true;
   pendingWarning =
     `<memory-warning>Automatic memory distillation keeps failing (session ${sessionId}: ${error.slice(0, 120)}). ` +
-    `Tell the user once, briefly. Details: ~/.agent-memory/agent-memory.log, or run \`bun ${cliPath} doctor\`.</memory-warning>`;
+    `Tell the user once, briefly. Details: run \`bun ${cliPath} logs --level error\` or \`bun ${cliPath} doctor\`.</memory-warning>`;
 }
 
 export function takeDistillWarning(): string | undefined {

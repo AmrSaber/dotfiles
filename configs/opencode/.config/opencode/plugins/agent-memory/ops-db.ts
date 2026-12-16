@@ -1,24 +1,39 @@
 import { Database } from "bun:sqlite";
 import { existsSync, mkdirSync, renameSync, rmSync, statSync } from "node:fs";
 import { dirname } from "node:path";
-import { logLine } from "./log";
+import { writeDbError } from "./db-errors";
+import { importLegacyLogs } from "./legacy-logs";
 import { opsDbPath } from "./paths";
 
-// ops.db holds the two run logs. They are write-heavy, disposable and pruned, so they live apart from memory.db.
-export const OPS_SCHEMA_VERSION = 2;
-export const LOG_TABLES = ["injection_log", "distill_log"] as const;
-type LogTable = (typeof LOG_TABLES)[number];
+// ops.db holds the logs table and nothing else of value: it is write-heavy and rotates by age (see appendLog).
+export const OPS_SCHEMA_VERSION = 3;
 
-const COLUMNS: Record<LogTable, string[]> = {
-  injection_log: ["id", "session_id", "message_id", "trigger", "started_at", "landed_at", "haiku_ms", "search_ms", "total_ms", "skipped_reason",
-    "query_json", "hit_ids_json", "kept_ids_json", "new_ids_json", "hits_json", "injected_chars", "landed_before_turn_end", "error"],
-  distill_log: ["id", "session_id", "from_seq", "to_seq", "started_at", "ms", "haiku_ms", "episodes_n", "facts_written_n", "facts_rejected_n",
-    "facts_by_kind_json", "rejections_json", "error"],
-};
+export const KINDS = ["recall", "distill", "audit", "diag"] as const;
+export type LogKind = (typeof KINDS)[number];
+export type LogLevel = "info" | "warn" | "error";
 
-const DAY_MS = 86_400_000;
-const DEFAULT_RETENTION_DAYS = 90;
-const VACUUM_ROWS = 1000;
+export interface LogEntry {
+  kind: LogKind;
+  level?: LogLevel;
+  // Defaults to the time of the append.
+  ts?: number;
+  sessionId?: string | null;
+  // What the row is about: a message id, a file path or a message range.
+  ref?: string | null;
+  durationMs?: number | null;
+  // Human-readable and searchable.
+  text: string;
+  // Anything else typed, as JSON.
+  data?: unknown;
+}
+
+const TEXT_CHARS = 4000;
+
+export function insertEntry(db: Database, entry: LogEntry, now = Date.now()) {
+  db.query("INSERT INTO log(ts, kind, level, session_id, ref, duration_ms, text, data) VALUES (?, ?, ?, ?, ?, ?, ?, ?)").run(
+    entry.ts ?? now, entry.kind, entry.level ?? "info", entry.sessionId ?? null, entry.ref ?? null, entry.durationMs ?? null,
+    entry.text.slice(0, TEXT_CHARS), entry.data === undefined ? null : JSON.stringify(entry.data));
+}
 
 export function openOpsDb(path = opsDbPath(), options: { readonly?: boolean } = {}): Database {
   if (options.readonly) {
@@ -28,16 +43,17 @@ export function openOpsDb(path = opsDbPath(), options: { readonly?: boolean } = 
   }
   mkdirSync(dirname(path), { recursive: true });
   const db = new Database(path, { create: true });
+  let leftovers: string[] = [];
   try {
     db.run("PRAGMA journal_mode = WAL");
     db.run("PRAGMA busy_timeout = 5000");
     db.run("PRAGMA synchronous = NORMAL");
     db.transaction(() => {
       db.run("CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)");
-      if (opsSchemaVersion(db) < 1) db.run(SCHEMA_V1);
-      if (opsSchemaVersion(db) < 2) migrateV2(db);
+      if (opsSchemaVersion(db) < 3) leftovers = migrateV3(db, dirname(path));
       db.run(`INSERT INTO meta(key, value) VALUES('schema_version', '${OPS_SCHEMA_VERSION}') ON CONFLICT(key) DO UPDATE SET value=excluded.value`);
     }).immediate();
+    for (const file of leftovers) rmSync(file, { force: true });
   } catch (error) {
     db.close();
     throw error;
@@ -52,55 +68,42 @@ export function opsSchemaVersion(db: Database): number {
   return row ? Number(row.value) : 0;
 }
 
-const SCHEMA_V1 = `
-  CREATE TABLE IF NOT EXISTS injection_log (
-    id INTEGER PRIMARY KEY,
-    session_id TEXT NOT NULL,
-    message_id TEXT,
-    trigger TEXT NOT NULL,
-    started_at INTEGER NOT NULL,
-    landed_at INTEGER,
-    haiku_ms INTEGER,
-    search_ms INTEGER,
-    total_ms INTEGER,
-    skipped_reason TEXT,
-    query_json TEXT,
-    hit_ids_json TEXT,
-    kept_ids_json TEXT,
-    new_ids_json TEXT,
-    hits_json TEXT,
-    injected_chars INTEGER NOT NULL DEFAULT 0,
-    landed_before_turn_end INTEGER,
-    error TEXT
-  );
-  CREATE INDEX IF NOT EXISTS injection_log_session_idx ON injection_log(session_id, id);
-  CREATE TABLE IF NOT EXISTS distill_log (
-    id INTEGER PRIMARY KEY,
-    session_id TEXT NOT NULL,
-    from_seq INTEGER,
-    to_seq INTEGER,
-    started_at INTEGER NOT NULL,
-    ms INTEGER,
-    haiku_ms INTEGER,
-    episodes_n INTEGER NOT NULL DEFAULT 0,
-    facts_written_n INTEGER NOT NULL DEFAULT 0,
-    facts_rejected_n INTEGER NOT NULL DEFAULT 0,
-    facts_by_kind_json TEXT,
-    rejections_json TEXT,
-    error TEXT
-  );
-  CREATE INDEX IF NOT EXISTS distill_log_session_idx ON distill_log(session_id, id);
-`;
-
-// The agent distiller logs what each run did: model steps and calls, action counts, changed paragraphs and a compact trace.
-const DISTILL_AGENT_COLUMNS = [
-  "steps INTEGER", "model_calls INTEGER", "actions_json TEXT", "replaced_n INTEGER NOT NULL DEFAULT 0", "removed_n INTEGER NOT NULL DEFAULT 0", "trace_json TEXT",
-];
-
-function migrateV2(db: Database) {
-  const have = new Set((db.query("PRAGMA table_info(distill_log)").all() as Array<{ name: string }>).map((column) => column.name));
-  for (const column of DISTILL_AGENT_COLUMNS) {
-    if (!have.has(column.split(" ")[0])) db.run(`ALTER TABLE distill_log ADD COLUMN ${column}`);
+// One table for every kind of log row. The old per-kind tables and files are imported once; their data is disposable, so a failed import is skipped.
+function migrateV3(db: Database, dir: string): string[] {
+  db.run(`
+    CREATE TABLE IF NOT EXISTS log (
+      id INTEGER PRIMARY KEY,
+      ts INTEGER NOT NULL,
+      kind TEXT NOT NULL,
+      level TEXT NOT NULL CHECK (level IN ('info', 'warn', 'error')),
+      session_id TEXT,
+      ref TEXT,
+      duration_ms INTEGER,
+      text TEXT,
+      data TEXT
+    );
+    CREATE INDEX IF NOT EXISTS log_ts_idx ON log(ts);
+    CREATE INDEX IF NOT EXISTS log_kind_ts_idx ON log(kind, ts);
+    CREATE INDEX IF NOT EXISTS log_session_ts_idx ON log(session_id, ts);
+    CREATE VIRTUAL TABLE IF NOT EXISTS log_fts USING fts5(
+      text,
+      content='log',
+      content_rowid='id',
+      tokenize="porter unicode61 tokenchars '_'"
+    );
+    CREATE TRIGGER IF NOT EXISTS log_ai AFTER INSERT ON log BEGIN
+      INSERT INTO log_fts(rowid, text) VALUES (new.id, new.text);
+    END;
+    CREATE TRIGGER IF NOT EXISTS log_ad AFTER DELETE ON log BEGIN
+      INSERT INTO log_fts(log_fts, rowid, text) VALUES ('delete', old.id, old.text);
+    END;
+  `);
+  try {
+    return importLegacyLogs(db, dir, (entry) => insertEntry(db, entry));
+  } catch (error) {
+    writeDbError(`importing the old logs failed, they are dropped: ${String(error)}`);
+    db.run("DROP TABLE IF EXISTS injection_log; DROP TABLE IF EXISTS distill_log");
+    return [];
   }
 }
 
@@ -117,38 +120,21 @@ export function opsHandle(): Database | undefined {
   if (shared) return shared.db;
   try {
     const db = openRecovering(path);
+    // The handle runs inside the shared server: a locked file must delay a log write only briefly.
     db.run("PRAGMA busy_timeout = 250");
     shared = { path, db };
     failing = false;
     return db;
   } catch (error) {
-    reportFailure("ops db open failed", error);
+    if (!failing) writeDbError(`ops db open failed: ${String(error)}`);
+    failing = true;
     return undefined;
-  }
-}
-
-// Run one log write. A failure is logged once, never thrown, and the next call reopens the file.
-export function writeOps(what: string, fn: (db: Database) => void): void {
-  const db = opsHandle();
-  if (!db) return;
-  try {
-    fn(db);
-    failing = false;
-  } catch (error) {
-    reportFailure(`${what} failed`, error);
-    closeOps();
   }
 }
 
 export function closeOps() {
   try { shared?.db.close(); } catch { /* already closed */ }
   shared = undefined;
-}
-
-function reportFailure(what: string, error: unknown) {
-  if (failing) return;
-  failing = true;
-  logLine("ERROR", `${what}: ${String(error)}`);
 }
 
 function openRecovering(path: string): Database {
@@ -159,7 +145,7 @@ function openRecovering(path: string): Database {
     const aside = `${path}.corrupt-${Date.now()}`;
     renameSync(path, aside);
     for (const suffix of ["-wal", "-shm"]) rmSync(path + suffix, { force: true });
-    logLine("ERROR", `ops db is corrupt (${String(error)}); moved to ${aside} and recreated`);
+    writeDbError(`ops db is corrupt (${String(error)}); moved to ${aside} and recreated`);
     return openOpsDb(path);
   }
 }
@@ -173,65 +159,6 @@ export function opsReader(path = opsDbPath()): Database | undefined {
   }
 }
 
-// ---- retention ------------------------------------------------------------------------------------------
-
-// 0 keeps everything. A missing or invalid value falls back to the default.
-export function retentionDays(): number {
-  const raw = process.env.AGENT_MEMORY_OPS_RETENTION_DAYS?.trim();
-  if (!raw) return DEFAULT_RETENTION_DAYS;
-  const days = Number(raw);
-  return Number.isFinite(days) && days >= 0 ? days : DEFAULT_RETENTION_DAYS;
-}
-
-export interface PruneResult {
-  injection: number;
-  distill: number;
-  vacuumed: boolean;
-}
-
-export function pruneOps(db: Database, options: { days?: number; now?: number } = {}): PruneResult {
-  const days = options.days ?? retentionDays();
-  const result: PruneResult = { injection: 0, distill: 0, vacuumed: false };
-  if (!(days > 0)) return result;
-  const cutoff = (options.now ?? Date.now()) - days * DAY_MS;
-  db.transaction(() => {
-    result.injection = db.query("DELETE FROM injection_log WHERE started_at < ?").run(cutoff).changes;
-    result.distill = db.query("DELETE FROM distill_log WHERE started_at < ?").run(cutoff).changes;
-  }).immediate();
-  if (result.injection + result.distill === 0) return result;
-  try {
-    if (result.injection + result.distill > VACUUM_ROWS) {
-      db.run("VACUUM");
-      result.vacuumed = true;
-    }
-    db.run("PRAGMA wal_checkpoint(TRUNCATE)");
-  } catch (error) {
-    // A reader holding the file blocks VACUUM and the checkpoint; the next run reclaims the space.
-    logLine("ERROR", `ops db compaction skipped: ${String(error)}`);
-  }
-  return result;
-}
-
-// Prune now and then once a day. The timer never keeps the process alive.
-export function startOpsRetention(): () => void {
-  const run = () => {
-    try {
-      const db = opsHandle();
-      if (!db) return;
-      const result = pruneOps(db);
-      if (result.injection + result.distill) {
-        logLine("INFO", `ops db pruned: ${result.injection} injection_log and ${result.distill} distill_log rows older than ${retentionDays()} days${result.vacuumed ? ", vacuumed" : ""}`);
-      }
-    } catch (error) {
-      logLine("ERROR", `ops db prune failed: ${String(error)}`);
-    }
-  };
-  run();
-  const timer = setInterval(run, DAY_MS);
-  timer.unref?.();
-  return () => clearInterval(timer);
-}
-
 // ---- status -------------------------------------------------------------------------------------------------
 
 export interface OpsStatus {
@@ -239,21 +166,32 @@ export interface OpsStatus {
   bytes: number;
   schemaVersion: number;
   retentionDays: number;
-  tables: Record<LogTable, { rows: number; oldest: number | null; newest: number | null }>;
+  kinds: Record<string, { rows: number; oldest: number; newest: number }>;
 }
 
 export function opsStatus(db: Database, path = opsDbPath()): OpsStatus {
-  const table = (name: LogTable) => db.query(`SELECT COUNT(*) AS rows, MIN(started_at) AS oldest, MAX(started_at) AS newest FROM ${name}`).get() as
-    { rows: number; oldest: number | null; newest: number | null };
+  const rows = db.query("SELECT kind, COUNT(*) AS rows, MIN(ts) AS oldest, MAX(ts) AS newest FROM log GROUP BY kind").all() as Array<{ kind: string; rows: number; oldest: number; newest: number }>;
   return {
     path, bytes: statSync(path).size, schemaVersion: opsSchemaVersion(db), retentionDays: retentionDays(),
-    tables: { injection_log: table("injection_log"), distill_log: table("distill_log") },
+    kinds: Object.fromEntries(rows.sort((a, b) => KINDS.indexOf(a.kind as LogKind) - KINDS.indexOf(b.kind as LogKind)).map(({ kind, ...rest }) => [kind, rest])),
   };
 }
 
 export function opsStatusLine(db: Database | undefined, path = opsDbPath()): string {
   if (!db) return "ops db: not available";
   const s = opsStatus(db, path);
-  return `ops db: ${s.tables.injection_log.rows} injection_log + ${s.tables.distill_log.rows} distill_log rows, ${(s.bytes / 1_048_576).toFixed(1)} MiB, ` +
-    `retention ${s.retentionDays ? `${s.retentionDays} days` : "off"}`;
+  const kinds = KINDS.map((kind) => `${s.kinds[kind]?.rows ?? 0} ${kind}`).join(" + ");
+  return `ops db: ${kinds} log rows, ${(s.bytes / 1_048_576).toFixed(1)} MiB, retention ${s.retentionDays ? `${s.retentionDays} days` : "off"}`;
+}
+
+// ---- retention ------------------------------------------------------------------------------------------------
+
+const DEFAULT_RETENTION_DAYS = 180;
+
+// 0 keeps everything. A missing or invalid value falls back to the default.
+export function retentionDays(): number {
+  const raw = process.env.AGENT_MEMORY_LOG_RETENTION_DAYS?.trim();
+  if (!raw) return DEFAULT_RETENTION_DAYS;
+  const days = Number(raw);
+  return Number.isFinite(days) && days >= 0 ? days : DEFAULT_RETENTION_DAYS;
 }

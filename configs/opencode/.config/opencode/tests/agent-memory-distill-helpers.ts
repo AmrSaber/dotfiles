@@ -3,6 +3,7 @@ import type { DistillDeps } from "../plugins/agent-memory/distill";
 import { getState } from "../plugins/agent-memory/distill-state";
 import { factsDirectory } from "../plugins/agent-memory/facts";
 import { openOpsDb } from "../plugins/agent-memory/ops-db";
+import { logRowsOf } from "./agent-memory-helpers";
 
 export const today = () => new Date().toISOString().slice(0, 10);
 export const mid = (sid: string, n: number) => `msg_${sid.replace(/\W/g, "")}${n}`;
@@ -80,7 +81,7 @@ export function fakeDeps(replies: Array<string | Error | ((prompt: string) => st
 export const query = <T = any>(sql: string, ...params: any[]) => { const db = openDb(); try { return db.query(sql).all(...params) as T[]; } finally { db.close(); } };
 export const state = (sid: string) => { const db = openDb(); try { return getState(db, sid); } finally { db.close(); } };
 export const opsQuery = <T = any>(sql: string) => { const db = openOpsDb(); try { return db.query(sql).all() as T[]; } finally { db.close(); } };
-export const logRows = () => opsQuery("SELECT * FROM distill_log ORDER BY id");
+export const logRows = () => logRowsOf("distill").map((row) => ({ id: row.id, ...row.data }));
 export const episodeCount = () => query<{ n: number }>("SELECT COUNT(*) n FROM episodes")[0].n;
 
 export type FakeEvents = { ctx: any; emit: (sessionID: string, type?: string) => void };

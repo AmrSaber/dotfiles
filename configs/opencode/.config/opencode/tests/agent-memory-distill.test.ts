@@ -13,10 +13,9 @@ import { factsDirectory } from "../plugins/agent-memory/facts";
 import { FACTS_RULES } from "../plugins/agent-memory/facts-rules";
 import { writeFlag } from "../plugins/agent-memory/flags";
 import { renderInjection } from "../plugins/agent-memory/injection";
-import { factsWriteLogPath } from "../plugins/agent-memory/paths";
 import { registerRecall } from "../plugins/agent-memory/recall";
 import { registerTools } from "../plugins/agent-memory/tools";
-import { useScratchDir } from "./agent-memory-helpers";
+import { auditEntries, diagLines, logRowsOf, useScratchDir } from "./agent-memory-helpers";
 import {
   append, episode, episodeCount, eventsContext, fact, fakeDeps, logRows, mid, opsQuery, query, reply, root, seed, seedTexts, setWatermark, state, today, waitFor,
   type FakeEvents,
@@ -84,7 +83,7 @@ test("the watermark moves only after a successful commit, together with the epis
   expect(state("sa")).toMatchObject({ lastSeq: 4, status: "ok", attempts: 0, error: null });
   // Only ids that exist in the chunk survive.
   expect(listEpisodes(openDb())[0].messageIds).toEqual([mid("sa", 1)]);
-  expect(logRows().map((r) => [r.from_seq, r.to_seq, r.episodes_n, r.error === null])).toEqual([[1, 4, 0, false], [1, 4, 1, true]]);
+  expect(logRows().map((r) => [r.fromSeq, r.toSeq, r.episodes, r.error === null])).toEqual([[1, 4, 0, false], [1, 4, 1, true]]);
 });
 
 test("compare-and-set refuses a stale writer and rolls back its episodes", async () => {
@@ -152,7 +151,7 @@ test("failures back off 30 s, 2 min, 10 min, 1 h, 6 h, then park the session as 
   expect(state("sa")).toMatchObject({ status: "failed", attempts: 6, nextTryAt: null });
   const warning = takeDistillWarning()!;
   expect(warning).toContain("<memory-warning>");
-  expect(warning).toContain("agent-memory.log");
+  expect(warning).toContain("logs --level error");
   expect(warning).toContain("doctor");
   expect(takeDistillWarning()).toBeUndefined();
 
@@ -398,7 +397,7 @@ test("two sessions writing the same fact file at once both land", async () => {
   const file = readFileSync(join(root(), "Tools/shared.md"), "utf8");
   for (const sid of sessions) expect(file).toContain(`Finding from ${sid}.`);
   expect(file.startsWith("---\ndescription:")).toBe(true);
-  expect(readFileSync(factsWriteLogPath(), "utf8").trim().split("\n")).toHaveLength(3);
+  expect(auditEntries()).toHaveLength(3);
 });
 
 const CHILD = join(import.meta.dir, "agent-memory-distill-child.ts");
@@ -444,7 +443,7 @@ test("a process killed between the model answer and the commit leaves nothing ha
   expect(episodeCount()).toBe(1);
   expect(state("sa")!.lastSeq).toBe(4);
   expect(readFileSync(factFile, "utf8").split("The Gerrit SSH port is 29418.")).toHaveLength(2);
-  expect(readFileSync(factsWriteLogPath(), "utf8").trim().split("\n")).toHaveLength(1);
+  expect(auditEntries()).toHaveLength(1);
 });
 
 // ---- episodes in search, tools and recall -------------------------------------------------------
@@ -521,8 +520,8 @@ test("recall finds episodes through Haiku's terms and lists them before messages
   expect(text).toContain('episode [');
   expect(text).toContain('"Gerrit SSH port blocked"');
   expect(text.indexOf("episode [")).toBeLessThan(text.indexOf("assistant in"));
-  const logged = opsQuery("SELECT hit_ids_json FROM injection_log WHERE hit_ids_json IS NOT NULL ORDER BY id DESC LIMIT 1")[0];
-  expect(JSON.parse(logged.hit_ids_json)[0]).toMatch(/^episode:\d+$/);
+  const logged = logRowsOf("recall").filter((row) => row.data.hitIds).at(-1)!;
+  expect(logged.data.hitIds[0]).toMatch(/^episode:\d+$/);
   const held = openDb();
   expect(ledgerEntries(held, "current")[0]).toMatchObject({ kind: "episode", title: "Gerrit SSH port blocked" });
   held.close();

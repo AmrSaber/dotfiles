@@ -7,9 +7,9 @@ import { agentInstructions, FACTS_RULES, renderCatalogue } from "../plugins/agen
 import { writeFact } from "../plugins/agent-memory/facts-write";
 import { injectFacts } from "../plugins/agent-memory/index";
 import { lockWithTimeout } from "../plugins/agent-memory/lock";
-import { factsLockPath, factsWriteLogPath } from "../plugins/agent-memory/paths";
+import { factsLockPath } from "../plugins/agent-memory/paths";
 import { registerTools } from "../plugins/agent-memory/tools";
-import { useScratchDir } from "./agent-memory-helpers";
+import { auditEntries, diagLines, logRowsOf, useScratchDir } from "./agent-memory-helpers";
 
 const scratch = useScratchDir();
 const root = () => factsDirectory();
@@ -161,7 +161,7 @@ test("create writes the file, indexes it at once and logs the write", async () =
   expect(result).toMatchObject({ ok: true, changed: true, path: "Topic/a.md" });
   expect(readFileSync(join(root(), "Topic/a.md"), "utf8")).toContain("Use port 1.");
   expect(find("port")).toMatchObject([{ path: "Topic/a.md", heading: "Setup" }]);
-  const lines = readFileSync(factsWriteLogPath(), "utf8").trim().split("\n").map((l) => JSON.parse(l));
+  const lines = auditEntries();
   expect(lines).toHaveLength(1);
   expect(lines[0]).toMatchObject({ sessionId: "ses_1", actor: "agent", kind: "knowledge", path: "Topic/a.md", mode: "create", shaBefore: null });
   expect(lines[0].shaAfter).toHaveLength(64);
@@ -211,7 +211,7 @@ test("create refuses an existing file, append needs one, and identical re-apply 
   const once = readFileSync(join(root(), "Topic/a.md"), "utf8");
   expect(await writeFact({ ...base(), path: "Topic/a.md", mode: "append", content: addition })).toMatchObject({ ok: true, changed: false });
   expect(readFileSync(join(root(), "Topic/a.md"), "utf8")).toBe(once);
-  expect(readFileSync(factsWriteLogPath(), "utf8").trim().split("\n")).toHaveLength(2);
+  expect(auditEntries()).toHaveLength(2);
 });
 
 test("append under a heading adds to the end of that section or creates it; replace swaps the file", async () => {
@@ -222,7 +222,7 @@ test("append under a heading adds to the end of that section or creates it; repl
   expect(text.indexOf("more one")).toBeGreaterThan(text.indexOf("first"));
   expect(text.indexOf("more one")).toBeLessThan(text.indexOf("# Two"));
   expect(text.indexOf("## Three")).toBeGreaterThan(text.indexOf("second"));
-  const log = readFileSync(factsWriteLogPath(), "utf8").trim().split("\n").map((l) => JSON.parse(l));
+  const log = auditEntries();
   expect(log[1].kind).toBe("decision");
   expect(log[1].after).toContain("more one");
 
@@ -300,7 +300,7 @@ test("facts_search finds files that were edited on disk and facts_write goes thr
   const ok = await call("facts_write", { path: "Tools/new.md", mode: "create", content: `fresh knowledge ${SRC}`, description: "decide x" }, { sessionID: "ses_9" });
   expect(ok).toContain("Wrote Tools/new.md");
   expect(await call("facts_search", { terms: ["fresh"] })).toContain("Tools/new.md");
-  expect(JSON.parse(readFileSync(factsWriteLogPath(), "utf8").trim().split("\n").at(-1)!).sessionId).toBe("ses_9");
+  expect(auditEntries().at(-1).sessionId).toBe("ses_9");
 });
 
 test("the catalogue and instructions are injected by default and not when AGENT_MEMORY_FACTS=off", () => {

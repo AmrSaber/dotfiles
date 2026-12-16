@@ -5,8 +5,8 @@ import { Database } from "bun:sqlite";
 import { captureNow, registerCapture } from "../plugins/agent-memory/capture";
 import { openDb } from "../plugins/agent-memory/db";
 import { spoolDir } from "../plugins/agent-memory/legacy-spool";
-import { dataDir, logPath } from "../plugins/agent-memory/paths";
-import { useScratchDir } from "./agent-memory-helpers";
+import { dataDir } from "../plugins/agent-memory/paths";
+import { auditEntries, diagLines, logRowsOf, useScratchDir } from "./agent-memory-helpers";
 
 const scratch = useScratchDir();
 const cleanups: Array<() => Promise<void>> = [];
@@ -70,7 +70,7 @@ const rowCount = () => {
   db.close();
   return n;
 };
-const logText = () => readFile(logPath(), "utf8").catch(() => "");
+const logText = async () => diagLines().join("\n");
 const turnEnd = (sessionID = "ses_a") => ({ type: "session.execution.succeeded", data: { sessionID } });
 
 test("a finished turn is stored directly, with tools but no output, and no spool or process appears", async () => {

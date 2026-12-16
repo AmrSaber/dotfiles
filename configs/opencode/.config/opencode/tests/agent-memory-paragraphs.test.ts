@@ -4,8 +4,7 @@ import { dirname, join } from "node:path";
 import { factsDirectory } from "../plugins/agent-memory/facts";
 import { splitParagraphs } from "../plugins/agent-memory/facts-paragraphs";
 import { editParagraph } from "../plugins/agent-memory/facts-write";
-import { factsWriteLogPath } from "../plugins/agent-memory/paths";
-import { useScratchDir } from "./agent-memory-helpers";
+import { auditEntries, diagLines, logRowsOf, useScratchDir } from "./agent-memory-helpers";
 
 useScratchDir();
 const root = () => factsDirectory();
@@ -42,7 +41,7 @@ test("replacing a paragraph changes only that paragraph, and the audit log keeps
   const result = await edit({ paragraph: 2, expected: "Intro paragraph. [source: a, 2026-11-01]", content: "New intro. [source: msg_1, 2026-12-15]", kind: "knowledge" });
   expect(result).toMatchObject({ ok: true, before: "Intro paragraph. [source: a, 2026-11-01]" });
   expect(readFileSync(file, "utf8")).toBe(FILE.replace("Intro paragraph. [source: a, 2026-11-01]", "New intro. [source: msg_1, 2026-12-15]"));
-  const entry = JSON.parse(readFileSync(factsWriteLogPath(), "utf8").trim());
+  const entry = auditEntries()[0];
   expect(entry).toMatchObject({ actor: "distiller", mode: "replace", paragraph: 2, path: "a.md", sessionId: "ses_1" });
   expect(entry.before).toContain("Intro paragraph.");
   expect(entry.after).toContain("New intro.");
@@ -66,7 +65,7 @@ test("removing a paragraph closes the gap and is audited with its reason; the la
   const removed = await edit({ op: "remove", paragraph: 5, expected: "- second item\n  continues here [source: a, 2026-11-01]", reason: "now false" });
   expect(removed.ok).toBe(true);
   expect(readFileSync(file, "utf8")).toBe(FILE.replace("- second item\n  continues here [source: a, 2026-11-01]\n", ""));
-  expect(JSON.parse(readFileSync(factsWriteLogPath(), "utf8").trim())).toMatchObject({ mode: "remove", paragraph: 5, reason: "now false", after: "" });
+  expect(auditEntries()[0]).toMatchObject({ mode: "remove", paragraph: 5, reason: "now false", after: "" });
 
   put("one.md", "---\ndescription: \"x.\"\n---\n\n# H\n\nOnly one. [source: a, 2026-11-01]\n");
   expect(await edit({ path: "one.md", op: "remove", paragraph: 2, expected: "Only one. [source: a, 2026-11-01]" })).toMatchObject({ ok: false, error: "would_empty_file" });

@@ -434,7 +434,7 @@ export async function registerRecall(ctx: Plugin.Context, options: RecallOptions
     if (state.failures < FAILURES_BEFORE_WARNING || state.failureReported || state.failureWarning) return;
     state.failureWarning =
       `<memory-warning>Automatic memory recall failed ${state.failures} times in a row (last error: ${failure.slice(0, 120)}). ` +
-      `Tell the user once, briefly. Details: ~/.agent-memory/agent-memory.log, or run \`bun ${CLI_PATH} doctor\`.</memory-warning>`;
+      `Tell the user once, briefly. Details: run \`bun ${CLI_PATH} logs --level error\` or \`bun ${CLI_PATH} doctor\`.</memory-warning>`;
   }
 
   function reader(): Database {

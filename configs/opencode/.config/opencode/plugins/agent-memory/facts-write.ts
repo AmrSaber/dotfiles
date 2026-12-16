@@ -1,10 +1,11 @@
-import { appendFileSync, existsSync, lstatSync, mkdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname, isAbsolute, join } from "node:path";
 import { parseFrontMatter, sha } from "./facts";
 import { splitParagraphs } from "./facts-paragraphs";
 import { lockWithTimeout } from "./lock";
-import { logLine } from "./log";
-import { factsLockPath, factsWriteLogPath } from "./paths";
+import { appendLog, logLine } from "./log";
+import { auditText } from "./log-text";
+import { factsLockPath } from "./paths";
 
 export interface WriteFactInput {
   root: string;
@@ -255,9 +256,8 @@ function record(input: AuditMeta, before: string | undefined, after: string) {
       before: old.slice(start, old.length - tail).slice(0, EXCERPT_CHARS),
       after: after.slice(start, after.length - tail).slice(0, EXCERPT_CHARS),
     };
-    mkdirSync(dirname(factsWriteLogPath()), { recursive: true });
-    appendFileSync(factsWriteLogPath(), `${JSON.stringify(entry)}\n`, "utf8");
+    appendLog({ kind: "audit", ts: Date.parse(entry.ts), sessionId: entry.sessionId, ref: entry.path, text: auditText(entry), data: entry });
   } catch (error) {
-    logLine("ERROR", `facts write log failed: ${String(error)}`);
+    logLine("ERROR", `facts audit failed: ${String(error)}`);
   }
 }

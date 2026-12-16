@@ -8,9 +8,8 @@ import { parseActions, serializeTrace, PROMPT_BUDGET_CHARS } from "../plugins/ag
 import { dueSessions, pendingTurns } from "../plugins/agent-memory/distill-state";
 import { registerDistill } from "../plugins/agent-memory/distill-triggers";
 import { writeFlag } from "../plugins/agent-memory/flags";
-import { factsWriteLogPath } from "../plugins/agent-memory/paths";
 import { registerRecall } from "../plugins/agent-memory/recall";
-import { useScratchDir } from "./agent-memory-helpers";
+import { auditEntries, diagLines, logRowsOf, useScratchDir } from "./agent-memory-helpers";
 import {
   actions, append, episode, episodeCount, eventsContext, fact, fakeDeps, finish, logRows, mid, root, seed, seedTexts, setWatermark, state, today, waitFor,
   type FakeEvents,
@@ -48,7 +47,7 @@ function seedFix(sid = "sa") {
 const read = (path = GATEWAY) => ({ type: "read_fact", path });
 const replace = (paragraph: number, text: string, sources = ["msg_sa1"], over: Record<string, unknown> = {}) => ({ type: "replace_fact", path: GATEWAY, paragraph, text, sources, ...over });
 const remove = (paragraph: number, sources = ["msg_sa1"], over: Record<string, unknown> = {}) => ({ type: "remove_fact", path: GATEWAY, paragraph, reason: "the servers list order is stable now", sources, ...over });
-const audit = () => (existsSync(factsWriteLogPath()) ? readFileSync(factsWriteLogPath(), "utf8").trim().split("\n").map((line) => JSON.parse(line)) : []);
+const audit = auditEntries;
 
 // ---- reply parsing -------------------------------------------------------------------------------
 
@@ -91,9 +90,9 @@ test("the agent searches and reads, then writes and finishes; steps, calls and a
   expect(file).toContain(`The Gerrit SSH port is 29418. [source: ${mid("sa", 1)} in sa, ${today()}]`);
   expect(file.indexOf("29418")).toBeGreaterThan(file.indexOf(OTHER));
   const [row] = logRows();
-  expect(row).toMatchObject({ steps: 2, model_calls: 2, episodes_n: 1, facts_written_n: 1, replaced_n: 0, removed_n: 0, error: null });
-  expect(JSON.parse(row.actions_json)).toEqual({ search_facts: 1, read_fact: 1, write_fact: 1, finish: 1 });
-  const trace = JSON.parse(row.trace_json);
+  expect(row).toMatchObject({ steps: 2, modelCalls: 2, episodes: 1, factsWritten: 1, replaced: 0, removed: 0, error: null });
+  expect(row.actions).toEqual({ search_facts: 1, read_fact: 1, write_fact: 1, finish: 1 });
+  const trace = row.trace;
   expect(trace.map((step: any) => step.a.map((a: any) => a.t))).toEqual([["search_facts", "read_fact"], ["write_fact", "finish"]]);
   expect(trace[1].a[0]).toMatchObject({ o: "applied", p: GATEWAY, m: [mid("sa", 1)] });
   expect(audit()[0]).toMatchObject({ actor: "distiller", kind: "knowledge", mode: "append", sessionId: "sa" });
@@ -117,7 +116,7 @@ test("a stale paragraph is replaced after it was read, with the new text sourced
   expect(audit()).toHaveLength(1);
   expect(audit()[0]).toMatchObject({ mode: "replace", paragraph: 2, kind: "knowledge" });
   expect(audit()[0].before).toContain("unstable order");
-  expect(logRows()[0]).toMatchObject({ replaced_n: 1, facts_written_n: 0, steps: 3 });
+  expect(logRows()[0]).toMatchObject({ replaced: 1, factsWritten: 0, steps: 3 });
   expect(result.changes).toEqual([{ verdict: "replace", path: GATEWAY }]);
 });
 
@@ -189,7 +188,7 @@ test("a removal needs a read paragraph, a new supporting message and a reason; i
   expect(text).toContain("# Gateway injection\n\n- The jumper switch");
   expect(audit()[0]).toMatchObject({ mode: "remove", paragraph: 2, reason: "the servers list order is stable now", kind: "knowledge" });
   expect(audit()[0].before).toContain("unstable order");
-  expect(logRows()[0]).toMatchObject({ removed_n: 1, replaced_n: 0 });
+  expect(logRows()[0]).toMatchObject({ removed: 1, replaced: 0 });
 });
 
 test("a removal citing a message outside the new range, or an assistant message for a preference, is rejected", async () => {
@@ -347,7 +346,7 @@ test("malformed JSON gets one repair retry that shows the error; a second failur
   expect(ok).toMatchObject({ status: "done", episodes: 1 });
   expect(deps.calls).toHaveLength(2);
   expect(deps.calls[1]).toContain("# Your last reply was not usable: invalid JSON");
-  expect(logRows()[0]).toMatchObject({ steps: 1, model_calls: 2 });
+  expect(logRows()[0]).toMatchObject({ steps: 1, modelCalls: 2 });
 
   seed("sb", 4);
   const bad = fakeDeps(["no json here"]);
@@ -671,5 +670,5 @@ test("distill-trace prints the last run's steps, actions and outcomes", async ()
   expect(out).toContain(`replace_fact ${GATEWAY} ¶2: applied`);
   expect(out).toContain("finish: ok: 0 episodes");
   const json = JSON.parse(Bun.spawnSync(["bun", join(import.meta.dir, "../plugins/agent-memory/cli.ts"), "distill-trace", "--session", "sa", "--json", "--db", join(scratch.dir(), "memory.db")], { env: process.env }).stdout.toString());
-  expect(json[0].trace[1].a[0]).toMatchObject({ t: "replace_fact", n: 2 });
+  expect(json[0].data.trace[1].a[0]).toMatchObject({ t: "replace_fact", n: 2 });
 });

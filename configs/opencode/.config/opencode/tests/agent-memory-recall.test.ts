@@ -3,7 +3,7 @@ process.env.AGENT_MEMORY_LIMIT_MS = "2000";
 import { afterEach, beforeEach, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import { logPath } from "../plugins/agent-memory/paths";
+import { appendLog } from "../plugins/agent-memory/log";
 import { ledgerEpoch } from "../plugins/agent-memory/ledger";
 import { openOpsDb } from "../plugins/agent-memory/ops-db";
 import { openDb, schemaVersion, SCHEMA_VERSION, upsertMessages } from "../plugins/agent-memory/db";
@@ -15,7 +15,7 @@ import { resolveFastModel } from "../plugins/agent-memory/model";
 import { registerRecall } from "../plugins/agent-memory/recall";
 import { RECALL_CUTOFFS, selectInjection } from "../plugins/agent-memory/cutoffs";
 import { writeFact } from "../plugins/agent-memory/facts-write";
-import { useScratchDir } from "./agent-memory-helpers";
+import { auditEntries, diagLines, logRowsOf, useScratchDir } from "./agent-memory-helpers";
 
 const scratch = useScratchDir();
 const cleanups: Array<() => Promise<void>> = [];
@@ -196,7 +196,7 @@ function fakeContext(options: { parentID?: string; sessions?: Record<string, { p
   const hooks = new Map<string, (event: any) => any>();
   const queue: Array<{ event: any; done: () => void }> = [];
   let wake: (() => void) | undefined;
-  const clock = { t: 1_000_000 };
+  const clock = { t: Date.now() };
   const ctx: any = {
     clock,
     puts: [] as Array<{ sessionID: string; key: string; value: string }>,
@@ -307,7 +307,7 @@ const rows = () => { const db = openOpsDb(); const r = recentRuns(db, 100).rever
 const workerRows = rows;
 // A fresh start for the next run: no logged runs and nothing held in the ledger.
 function forgetRuns() {
-  const ops = openOpsDb(); ops.run("DELETE FROM injection_log"); ops.close();
+  const ops = openOpsDb(); ops.run("DELETE FROM log"); ops.close();
   const db = openDb(); db.run("DELETE FROM ledger"); db.close();
 }
 const waitRows = (n: number) => waitFor(() => workerRows().length >= n);
@@ -360,10 +360,10 @@ test("a prompt triggers Haiku, searches other sessions only, adds one synthetic 
   expect(ctx.puts).toHaveLength(0);
   expect(ctx.lastModel).toEqual({ providerID: "amazon-bedrock", id: "global.anthropic.claude-haiku-5-5" });
   const [row] = workerRows();
-  expect(row).toMatchObject({ session_id: "ses_now", message_id: "msg_1", trigger: "prompt", skipped_reason: null, landed_before_turn_end: 1, injected_chars: sent.text.length });
-  expect(row.total_ms).toBeGreaterThanOrEqual(400);
-  expect(JSON.parse(row.hit_ids_json!).sort()).toEqual(["p1", "p2"]);
-  expect(JSON.parse(row.query_json!)).toMatchObject({
+  expect(row).toMatchObject({ sessionId: "ses_now", messageId: "msg_1", trigger: "prompt", skippedReason: null, landedBeforeTurnEnd: true, injectedChars: sent.text.length });
+  expect(row.totalMs).toBeGreaterThanOrEqual(400);
+  expect([...row.hitIds!].sort()).toEqual(["p1", "p2"]);
+  expect(row.query).toMatchObject({
     fts: ["gerrit", "ssh", "29418"], ledgerSize: 0, delivery: "synthetic", fetched: { messages: 2, episodes: 0, facts: 0 }, passed: { messages: 2, episodes: 0, facts: 0 },
   });
 });
@@ -376,8 +376,8 @@ test("with the calibrated cutoffs a tiny index gives only facts, and nothing at 
   ctx.prompt("ses_now", "m1", "why is the gerrit ssh port blocked again?");
   await waitRows(1);
   expect(ctx.synthetic).toHaveLength(0);
-  expect(workerRows()[0].skipped_reason).toBe("below_cutoff");
-  expect(JSON.parse(workerRows()[0].query_json!)).toMatchObject({ fetched: { messages: 2 }, fresh: { messages: 2 }, passed: { messages: 0, episodes: 0, facts: 0 } });
+  expect(workerRows()[0].skippedReason).toBe("below_cutoff");
+  expect(workerRows()[0].query).toMatchObject({ fetched: { messages: 2 }, fresh: { messages: 2 }, passed: { messages: 0, episodes: 0, facts: 0 } });
 
   await writeGerritFact();
   ctx.prompt("ses_now", "m2", "why is the gerrit ssh port blocked again? once more");
@@ -387,7 +387,7 @@ test("with the calibrated cutoffs a tiny index gives only facts, and nothing at 
   expect(sent.text).toContain(`Relevant facts (read the file for details):\n- ${join(process.env.ORGANIC_FACTS_DIR!, "Ring/gerrit.md")} › SSH port: `);
   expect(sent.text).not.toContain("messageId=");
   await waitRows(2);
-  expect(JSON.parse(workerRows()[1].hit_ids_json!)).toEqual(["fact:Ring/gerrit.md#SSH port"]);
+  expect(workerRows()[1].hitIds).toEqual(["fact:Ring/gerrit.md#SSH port"]);
 });
 
 test("the current session is excluded from recall", async () => {
@@ -398,7 +398,7 @@ test("the current session is excluded from recall", async () => {
   ctx.prompt("past1", "msg_1", "why is the gerrit ssh port blocked again?");
   await waitRows(1);
   expect(ctx.synthetic).toHaveLength(0);
-  expect(workerRows()[0].skipped_reason).toBe("no_hits");
+  expect(workerRows()[0].skippedReason).toBe("no_hits");
 });
 
 test("gated messages never call Haiku and are logged with a reason; a recall message never triggers recall", async () => {
@@ -410,7 +410,7 @@ test("gated messages never call Haiku and are logged with a reason; a recall mes
   ctx.prompt("ses_now", "m3", '<recalled-memory note="x">gerrit ssh port 29418 findings</recalled-memory>');
   await waitRows(3);
   expect(ctx.generateCalls).toBe(0);
-  expect(workerRows().map((r) => r.skipped_reason)).toEqual(["too_short", "system_message", "system_message"]);
+  expect(workerRows().map((r) => r.skippedReason)).toEqual(["too_short", "system_message", "system_message"]);
 });
 
 test("a synthetic recall message in the history never reaches the query prompt", async () => {
@@ -455,8 +455,8 @@ test("a newer prompt aborts the in-flight run and its stale result is dropped", 
   expect(textIds(ctx.synthetic[0])).toContain("p3");
   expect(textIds(ctx.synthetic[0])).not.toContain("p2");
   const [first, second] = workerRows();
-  expect(first).toMatchObject({ message_id: "msg_old", skipped_reason: "superseded" });
-  expect(second).toMatchObject({ message_id: "msg_new", skipped_reason: null });
+  expect(first).toMatchObject({ messageId: "msg_old", skippedReason: "superseded" });
+  expect(second).toMatchObject({ messageId: "msg_new", skippedReason: null });
 });
 
 test("a result that finishes after a newer message arrived is dropped before it is sent", async () => {
@@ -477,7 +477,7 @@ test("a result that finishes after a newer message arrived is dropped before it 
   ctx.prompt("ses_now", "msg_new", "what does the forage bunsho exporter deploy need?");
   await waitRows(2);
   expect(ctx.synthetic.map(textIds).flat()).not.toContain("p2");
-  expect(workerRows().find((r) => r.message_id === "msg_old")?.skipped_reason).toBe("superseded");
+  expect(workerRows().find((r) => r.messageId === "msg_old")?.skippedReason).toBe("superseded");
 });
 
 test("Haiku skip and a query without hits inject nothing", async () => {
@@ -490,7 +490,7 @@ test("Haiku skip and a query without hits inject nothing", async () => {
   ctx.prompt("ses_now", "m2", "completely different: how do I water a cactus properly?");
   await waitRows(2);
   expect(ctx.synthetic).toHaveLength(0);
-  expect(workerRows().map((r) => r.skipped_reason)).toEqual(["haiku_skip", "no_hits"]);
+  expect(workerRows().map((r) => r.skippedReason)).toEqual(["haiku_skip", "no_hits"]);
 });
 
 test("the ledger keeps a hit from being sent twice, and the query prompt lists what was fetched", async () => {
@@ -507,7 +507,7 @@ test("the ledger keeps a hit from being sent twice, and the query prompt lists w
   await waitRows(2);
   expect(ctx.prompts[1]).toContain("ALREADY FETCHED");
   expect(ctx.prompts[1]).toContain("- p2 [2026-11-01] message");
-  expect(workerRows()[1].skipped_reason).toBe("already_shown");
+  expect(workerRows()[1].skippedReason).toBe("already_shown");
   expect(ctx.synthetic).toHaveLength(1);
 
   ctx.prompt("ses_now", "m3", "now both the gerrit port and the forage bunsho deploy");
@@ -515,7 +515,7 @@ test("the ledger keeps a hit from being sent twice, and the query prompt lists w
   expect(textIds(ctx.synthetic[1])).toContain("p3");
   expect(textIds(ctx.synthetic[1])).not.toContain("p1");
   expect(textIds(ctx.synthetic[1])).not.toContain("p2");
-  expect(JSON.parse(workerRows()[2].query_json!).ledgerSize).toBe(2);
+  expect((workerRows()[2].query as any).ledgerSize).toBe(2);
 });
 
 test("the ledger survives a restart because it lives in memory.db", async () => {
@@ -536,7 +536,7 @@ test("the ledger survives a restart because it lives in memory.db", async () => 
   expect(second.prompts[0]).toContain("ALREADY FETCHED");
   expect(second.prompts[0]).toContain("p2");
   expect(second.synthetic).toHaveLength(0);
-  expect(workerRows()[1].skipped_reason).toBe("already_shown");
+  expect(workerRows()[1].skippedReason).toBe("already_shown");
 });
 
 test("compaction resets the ledger, so the same findings can come back with a new id", async () => {
@@ -565,7 +565,7 @@ test("compaction resets the ledger, so the same findings can come back with a ne
   again.prompt("ses_now", "m3", "why is the gerrit ssh port blocked again? third time");
   await waitRows(3);
   expect(again.synthetic).toHaveLength(0);
-  expect(workerRows()[2].skipped_reason).toBe("already_shown");
+  expect(workerRows()[2].skippedReason).toBe("already_shown");
 });
 
 test("the old instructions entry is removed once per session, and a failing removal changes nothing", async () => {
@@ -586,7 +586,7 @@ test("the old instructions entry is removed once per session, and a failing remo
   await start(failing);
   failing.prompt("other", "m1", "why is the gerrit ssh port blocked again?");
   await waitFor(() => failing.synthetic.length === 1);
-  expect(readFileSync(logPath(), "utf8")).toContain("legacy entry remove failed: boom");
+  expect(diagLines().join("\n")).toContain("legacy entry remove failed: boom");
 });
 
 test("a failing synthetic call is logged as a failed run and the hits stay out of the ledger", async () => {
@@ -622,7 +622,7 @@ test("while the model writes its last answer the message waits for a tool call, 
   await toolEvent(ctx, "session.tool.called");
   await waitFor(() => ctx.synthetic.length === 1);
   await waitRows(1);
-  expect(JSON.parse(workerRows()[0].query_json!)).toHaveProperty("deferredMs");
+  expect(workerRows()[0].query).toHaveProperty("deferredMs");
 });
 
 test("a message that waited is sent when the turn ends, to wait in the inbox for the next prompt", async () => {
@@ -637,7 +637,7 @@ test("a message that waited is sent when the turn ends, to wait in the inbox for
   await turnEnd(ctx);
   await waitFor(() => ctx.synthetic.length === 1);
   await waitRows(1);
-  expect(workerRows()[0].landed_before_turn_end).toBe(0);
+  expect(workerRows()[0].landedBeforeTurnEnd).toBe(false);
 });
 
 test("a message lands at once while a tool runs or no turn runs, and after the limit when no event arrives", async () => {
@@ -675,7 +675,7 @@ test("a newer prompt drops a message that still waits", async () => {
   expect(textIds(ctx.synthetic[0])).toContain("p3");
   expect(textIds(ctx.synthetic[0])).not.toContain("p2");
   await waitRows(2);
-  expect(workerRows()[0].skipped_reason).toBe("superseded");
+  expect(workerRows()[0].skippedReason).toBe("superseded");
 });
 
 test("a turn end starts no recall run of its own", async () => {
@@ -700,7 +700,7 @@ test("landed_before_turn_end is false when the turn ended before the message lan
   await waitFor(() => ctx.generateCalls === 1);
   await turnEnd(ctx, "session.execution.failed");
   await waitRows(1);
-  expect(workerRows()[0].landed_before_turn_end).toBe(0);
+  expect(workerRows()[0].landedBeforeTurnEnd).toBe(false);
 });
 
 test("latency policy: under 1 s no warning, 1-2 s a mild one, over 2 s a stronger one, each shown once", async () => {
@@ -761,7 +761,7 @@ test("three consecutive failures stage one warning that names the log and doctor
   const parts = ctx.context("ses_now");
   const warning = parts.find((t: string) => t.startsWith("<memory-warning>"))!;
   expect(warning).toContain("3 times");
-  expect(warning).toContain("agent-memory.log");
+  expect(warning).toContain("logs --level error");
   expect(warning).toContain("doctor");
   expect(ctx.context("ses_now").some((t: string) => t.startsWith("<memory-warning>"))).toBe(false);
   expect(workerRows().every((r) => r.error?.includes("bedrock down"))).toBe(true);
@@ -833,7 +833,7 @@ test("/memory off persists, stops recall, and survives re-setup", async () => {
   expect(ctx.synthetic[1].text).toContain("off");
 
   ctx.prompt("ses_now", "m2", "why is the gerrit ssh port blocked again? second time");
-  await waitFor(() => rows().some((r) => r.skipped_reason === "opted_out"));
+  await waitFor(() => rows().some((r) => r.skippedReason === "opted_out"));
   expect(ctx.generateCalls).toBe(1);
   expect(ctx.synthetic).toHaveLength(2);
 
@@ -841,7 +841,7 @@ test("/memory off persists, stops recall, and survives re-setup", async () => {
   const again = fakeContext();
   await start(again);
   again.prompt("ses_now", "m3", "why is the gerrit ssh port blocked again? third time");
-  await waitFor(() => rows().filter((r) => r.skipped_reason === "opted_out").length >= 2);
+  await waitFor(() => rows().filter((r) => r.skippedReason === "opted_out").length >= 2);
   expect(again.generateCalls).toBe(0);
 
   await again.commands.get("memory")!({ sessionID: "ses_now", prompt: { text: "on" }, delivery: "steer" });
@@ -877,7 +877,7 @@ test("a subagent inherits the parent's opt-out unless it has its own flag", asyn
   await start(ctx);
   await ctx.commands.get("memory")!({ sessionID: "parent", prompt: { text: "off" }, delivery: "steer" });
   ctx.prompt("child", "m1", "why is the gerrit ssh port blocked again?");
-  await waitFor(() => rows().some((r) => r.session_id === "child" && r.skipped_reason === "opted_out"));
+  await waitFor(() => rows().some((r) => r.sessionId === "child" && r.skippedReason === "opted_out"));
   expect(ctx.generateCalls).toBe(0);
 
   await ctx.commands.get("memory")!({ sessionID: "child", prompt: { text: "on" }, delivery: "steer" });
@@ -892,8 +892,9 @@ test("a subagent inherits the parent's opt-out unless it has its own flag", asyn
 
 test("latency stats cover avg, p95, buckets and landed-before-turn-end", () => {
   const db = openOpsDb();
-  const insert = db.query("INSERT INTO injection_log(session_id, trigger, started_at, landed_at, haiku_ms, total_ms, landed_before_turn_end) VALUES ('s','prompt',1,2,1,?,?)");
-  for (const [ms, landed] of [[500, 1], [900, 1], [1500, 0], [2500, 1]]) insert.run(ms, landed);
+  for (const [ms, landed] of [[500, true], [900, true], [1500, false], [2500, true]] as const) {
+    appendLog({ kind: "recall", ts: Date.now(), durationMs: ms, text: "run", data: { landedAt: 2, haikuMs: 1, landedBeforeTurnEnd: landed } });
+  }
   const stats = latencyStats(db);
   expect(stats).toMatchObject({ runs: 4, avgMs: 1350, p95Ms: 2500, under1s: 2, between1and2s: 1, over2s: 1, landedBeforeTurnEndPct: 75 });
   db.close();

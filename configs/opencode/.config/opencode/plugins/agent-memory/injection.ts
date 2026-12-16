@@ -2,8 +2,8 @@ import type { Database } from "bun:sqlite";
 import { join } from "node:path";
 import { sha } from "./facts";
 import { RECALL_KEY } from "./gate";
-import { logLine } from "./log";
-import { writeOps } from "./ops-db";
+import { appendLog } from "./log";
+import { recallText } from "./log-text";
 import type { Hit } from "./search";
 
 export { RECALL_KEY };
@@ -116,42 +116,20 @@ function oneLine(text: string): string {
   return text.replace(/\s+/g, " ").replaceAll('"', "'").slice(0, 80);
 }
 
-// A failed log write is logged and swallowed: it must never fail a recall run.
 export function insertRun(run: RunRecord) {
-  const json = (value: unknown) => (value === undefined || value === null ? null : JSON.stringify(value));
-  writeOps("injection_log write", (db) => db.query(`
-    INSERT INTO injection_log(session_id, message_id, trigger, started_at, landed_at, haiku_ms, search_ms, total_ms,
-      skipped_reason, query_json, hit_ids_json, injected_chars, landed_before_turn_end, error)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-  `).run(run.sessionId, run.messageId, run.trigger, run.startedAt, run.landedAt, run.haikuMs, run.searchMs, run.totalMs,
-    run.skippedReason, json(run.query), json(run.hitIds),
-    run.injectedChars, run.landedBeforeTurnEnd === null ? null : Number(run.landedBeforeTurnEnd), run.error));
+  const { sessionId, messageId, startedAt, totalMs, ...data } = run;
+  appendLog({ kind: "recall", level: run.error ? "error" : "info", ts: startedAt, sessionId, ref: messageId, durationMs: totalMs, text: recallText(run), data });
 }
 
-export interface LogRow {
+export interface RunRow extends RunRecord {
   id: number;
-  session_id: string;
-  message_id: string | null;
-  trigger: string;
-  started_at: number;
-  landed_at: number | null;
-  haiku_ms: number | null;
-  search_ms: number | null;
-  total_ms: number | null;
-  skipped_reason: string | null;
-  query_json: string | null;
-  hit_ids_json: string | null;
-  kept_ids_json: string | null;
-  new_ids_json: string | null;
-  hits_json: string | null;
-  injected_chars: number;
-  landed_before_turn_end: number | null;
-  error: string | null;
 }
 
-export function recentRuns(db: Database | undefined, limit: number): LogRow[] {
-  if (!db || !hasInjectionLog(db)) return [];
-  return db.query("SELECT * FROM injection_log ORDER BY id DESC LIMIT ?").all(limit) as LogRow[];
+// The latest recall runs, newest first.
+export function recentRuns(db: Database | undefined, limit: number): RunRow[] {
+  if (!db || !hasLogTable(db)) return [];
+  const rows = db.query("SELECT id, ts, session_id, ref, duration_ms, data FROM log WHERE kind = 'recall' ORDER BY ts DESC, id DESC LIMIT ?").all(limit) as any[];
+  return rows.map((row) => ({ ...JSON.parse(row.data), id: row.id, sessionId: row.session_id, messageId: row.ref, startedAt: row.ts, totalMs: row.duration_ms }));
 }
 
 export interface LatencyStats {
@@ -167,11 +145,11 @@ export interface LatencyStats {
 // Latency covers the runs that called the LLM and landed an entry: that is the delay a user can feel.
 export function latencyStats(db: Database | undefined, sample = 500): LatencyStats {
   const empty = { runs: 0, avgMs: null, p95Ms: null, under1s: 0, between1and2s: 0, over2s: 0, landedBeforeTurnEndPct: null };
-  if (!db || !hasInjectionLog(db)) return empty;
+  if (!db || !hasLogTable(db)) return empty;
   const rows = db.query(`
-    SELECT total_ms, landed_before_turn_end FROM injection_log
-    WHERE haiku_ms IS NOT NULL AND landed_at IS NOT NULL AND total_ms IS NOT NULL
-    ORDER BY id DESC LIMIT ?
+    SELECT duration_ms AS total_ms, json_extract(data, '$.landedBeforeTurnEnd') AS landed_before_turn_end FROM log
+    WHERE kind = 'recall' AND json_extract(data, '$.haikuMs') IS NOT NULL AND json_extract(data, '$.landedAt') IS NOT NULL AND duration_ms IS NOT NULL
+    ORDER BY ts DESC, id DESC LIMIT ?
   `).all(sample) as Array<{ total_ms: number; landed_before_turn_end: number | null }>;
   if (!rows.length) return empty;
   const totals = rows.map((row) => row.total_ms).sort((a, b) => a - b);
@@ -192,7 +170,7 @@ export function recallEnabled(): boolean {
 }
 
 export function recallStatusLines(db: Database | undefined): string[] {
-  if (!db || !hasInjectionLog(db)) return ["recall: injection log unavailable (ops.db missing or unreadable)"];
+  if (!db || !hasLogTable(db)) return ["recall: run log unavailable (ops.db missing or unreadable)"];
   const stats = latencyStats(db);
   const lines = [
     `recall: ${recallEnabled() ? "enabled" : "disabled (AGENT_MEMORY_RECALL)"}`,
@@ -201,13 +179,13 @@ export function recallStatusLines(db: Database | undefined): string[] {
       : "recall latency: no runs yet",
   ];
   for (const row of recentRuns(db, 5)) {
-    lines.push(`  #${row.id} ${row.trigger} ${new Date(row.started_at).toISOString().slice(0, 19)} ` +
-      `total=${row.total_ms ?? "-"}ms hits=${row.hit_ids_json ? JSON.parse(row.hit_ids_json).length : 0} ` +
-      `${row.skipped_reason ? `skipped=${row.skipped_reason}` : ""}${row.error ? ` error=${row.error.slice(0, 80)}` : ""}`.trimEnd());
+    lines.push(`  #${row.id} ${row.trigger} ${new Date(row.startedAt).toISOString().slice(0, 19)} ` +
+      `total=${row.totalMs ?? "-"}ms hits=${row.hitIds?.length ?? 0} ` +
+      `${row.skippedReason ? `skipped=${row.skippedReason}` : ""}${row.error ? ` error=${row.error.slice(0, 80)}` : ""}`.trimEnd());
   }
   return lines;
 }
 
-function hasInjectionLog(db: Database): boolean {
-  return !!db.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='injection_log'").get();
+function hasLogTable(db: Database): boolean {
+  return !!db.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='log'").get();
 }
