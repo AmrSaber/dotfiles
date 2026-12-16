@@ -4,7 +4,6 @@ import { join } from "node:path";
 import { Database } from "bun:sqlite";
 import { captureNow, registerCapture } from "../plugins/agent-memory/capture";
 import { openDb } from "../plugins/agent-memory/db";
-import { spoolDir } from "../plugins/agent-memory/legacy-spool";
 import { dataDir } from "../plugins/agent-memory/paths";
 import { auditEntries, diagLines, logRowsOf, useScratchDir } from "./agent-memory-helpers";
 
@@ -73,21 +72,10 @@ const rowCount = () => {
 const logText = async () => diagLines().join("\n");
 const turnEnd = (sessionID = "ses_a") => ({ type: "session.execution.succeeded", data: { sessionID } });
 
-test("a finished turn is stored directly, with tools but no output, and no spool or process appears", async () => {
+test("a finished turn is stored directly, with tools but no output", async () => {
   const ctx = fakeContext();
   cleanups.push(await registerCapture(ctx as any));
-  const spawn = Bun.spawn;
-  let spawned = 0;
-  (Bun as any).spawn = (...args: any[]) => { spawned++; return (spawn as any)(...args); };
-  try {
-    await ctx.emit(turnEnd());
-  } finally {
-    (Bun as any).spawn = spawn;
-  }
-
-  expect(spawned).toBe(0);
-  expect(await readdir(dataDir())).not.toContain("spool");
-  expect(await readdir(dataDir())).not.toContain("worker.lock");
+  await ctx.emit(turnEnd());
   const db = openDb();
   const rows = db.query("SELECT id, role, seq, text, tools FROM messages ORDER BY seq").all() as any[];
   expect(rows.map((r) => [r.id, r.role, r.seq])).toEqual([["msg_1", "user", 1], ["msg_2", "assistant", 2], ["msg_3", "assistant", 3]]);
@@ -145,18 +133,14 @@ test.each(["interrupted", "failed"])("a %s turn is captured too", async (outcome
   expect(rowCount()).toBe(1);
 });
 
-test("unrelated events are ignored, and AGENT_MEMORY_CAPTURE=off disables capture and the spool import", async () => {
-  await mkdir(spoolDir(), { recursive: true });
-  const snapshot = { session: { id: "ses_old" }, messages: [{ id: "m_old", role: "user", ts: 1, text: "queued" }] };
-  await writeFile(join(spoolDir(), "ses_old.000000000000001.aaaa.json"), JSON.stringify(snapshot));
+test("unrelated events are ignored, and AGENT_MEMORY_CAPTURE=off disables capture", async () => {
   const ctx = fakeContext();
   process.env.AGENT_MEMORY_CAPTURE = " No ";
   cleanups.push(await registerCapture(ctx as any));
   await ctx.emit({ type: "session.renamed", data: { sessionID: "ses_a" } });
   await ctx.emit(turnEnd());
   await ctx.hooks.get("compaction")!({ sessionID: "ses_a" });
-  expect(await readdir(scratch.dir())).toEqual(["spool"]);
-  expect(await readdir(spoolDir())).toHaveLength(1);
+  expect(await readdir(scratch.dir())).toEqual([]);
 });
 
 test("a failing context read is logged and never thrown", async () => {
@@ -306,49 +290,4 @@ test("captureNow works without a registered capture and skips empty sessions", a
   expect(await readdir(scratch.dir())).not.toContain("memory.db");
   await captureNow(fakeContext() as any, "ses_a");
   expect(rowCount()).toBe(3);
-});
-
-const legacyName = (session: string, stamp: number) => `${session}.${String(stamp).padStart(15, "0")}.aaaa.json`;
-
-test("leftover spool files are stored in order when the plugin starts, then the spool and worker lock are removed", async () => {
-  await mkdir(join(spoolDir(), "bad"), { recursive: true });
-  await writeFile(join(scratch.dir(), "worker.lock"), "");
-  const snapshot = (text: string) => ({ session: { id: "ses_old" }, messages: [{ id: "m_old", role: "user", ts: 1, text }] });
-  await writeFile(join(spoolDir(), legacyName("ses_old", 2)), JSON.stringify(snapshot("newer")));
-  await writeFile(join(spoolDir(), legacyName("ses_old", 1)), JSON.stringify(snapshot("older")));
-  cleanups.push(await registerCapture(fakeContext() as any));
-
-  const db = openDb();
-  expect((db.query("SELECT text FROM messages WHERE id='m_old'").get() as any).text).toBe("newer");
-  db.close();
-  expect(await readdir(scratch.dir())).not.toContain("spool");
-  expect(await readdir(scratch.dir())).not.toContain("worker.lock");
-});
-
-test("a corrupt leftover spool file is logged and removed without blocking the others", async () => {
-  await mkdir(spoolDir(), { recursive: true });
-  await writeFile(join(spoolDir(), legacyName("ses_y", 1)), "{not json");
-  const good = { session: { id: "ses_y" }, messages: [{ id: "m1", role: "user", ts: 1, text: "fine" }] };
-  await writeFile(join(spoolDir(), legacyName("ses_y", 2)), JSON.stringify(good));
-  cleanups.push(await registerCapture(fakeContext() as any));
-
-  expect(rowCount()).toBe(1);
-  expect(await logText()).toContain("removed corrupt spool file ses_y.000000000000001.aaaa.json");
-  expect(await readdir(scratch.dir())).not.toContain("spool");
-});
-
-test("a leftover spool file that cannot be stored stays for the next start", async () => {
-  await mkdir(spoolDir(), { recursive: true });
-  const snapshot = { session: { id: "ses_x" }, messages: [{ id: "m1", role: "user", ts: 1, text: "retry me" }] };
-  await writeFile(join(spoolDir(), legacyName("ses_x", 1)), JSON.stringify(snapshot));
-  // A directory where the database file should be makes every open fail.
-  await mkdir(join(scratch.dir(), "memory.db"));
-  const stop = await registerCapture(fakeContext() as any);
-  expect(await readdir(spoolDir())).toHaveLength(1);
-  await stop();
-
-  await (await import("node:fs/promises")).rm(join(scratch.dir(), "memory.db"), { recursive: true });
-  cleanups.push(await registerCapture(fakeContext() as any));
-  expect(rowCount()).toBe(1);
-  expect(await readdir(scratch.dir())).not.toContain("spool");
 });

@@ -22,7 +22,6 @@ agent-memory stores every user and assistant message in one SQLite database and 
 | `plugins/agent-memory/index.ts` | Register capture, recall and tools; return one cleanup. |
 | `plugins/agent-memory/capture.ts` | Subscribe to turn-end events and the compaction hook; build the snapshot; per-session lock and dirty marker; `captureNow` for the distiller. |
 | `plugins/agent-memory/store.ts` | Upsert a snapshot into `memory.db` in one transaction with a short lock wait and bounded retries. |
-| `plugins/agent-memory/legacy-spool.ts` | Transition code: store and remove the spool directory of earlier versions at plugin start. Delete in a later release. |
 | `plugins/agent-memory/db.ts` | Open the database, run migrations, upsert messages, reindex. |
 | `plugins/agent-memory/text.ts` | Redact secrets, expand identifiers, summarize tool input. |
 | `plugins/agent-memory/search.ts` | Search, context, get, list sessions, status. |
@@ -37,7 +36,6 @@ agent-memory stores every user and assistant message in one SQLite database and 
 | `plugins/agent-memory/log.ts` | `appendLog` (the one write path, rotates by age), `logLine`, `queryLogs`, `lastError`. |
 | `plugins/agent-memory/log-text.ts` | The searchable text of each kind of log row. |
 | `plugins/agent-memory/db-errors.ts` | `db-errors.log`: the plain-text fallback for log rows that cannot be written. |
-| `plugins/agent-memory/legacy-logs.ts` | Transition code: import the old log tables and files into the `log` table once. Delete in a later release. |
 | `plugins/agent-memory/model.ts` | Resolve `OC_FAST_MODEL`. |
 | `plugins/agent-memory/flags.ts` | Per-session opt-out flags in the database. |
 | `plugins/agent-memory/events.ts` | Resubscribing event stream shared by capture and recall. |
@@ -132,7 +130,6 @@ Nothing else is persisted outside these files and the Markdown facts.
 3. The plugin takes a non-blocking per-session `flock` (`locks/capture-<session>.lock`). Every plugin instance (one per location) receives the same event, so only one builds the snapshot. An instance that loses the lock writes a dirty marker (`locks/capture-<session>.dirty`) and tries once more. The winner checks the marker after it releases the lock and captures again if it is set, so an event that arrives while the winner is reading is never lost.
 4. The snapshot is upserted into `memory.db` in one transaction (`BEGIN IMMEDIATE`), in the plugin's own process. There is no queue file and no helper process.
 5. The write runs inside the shared OpenCode server, so it waits at most 250 ms for a locked database. On `SQLITE_BUSY` it retries twice, 500 ms apart, without blocking the event loop while it waits, then logs one error and gives up. Nothing is lost for good: every snapshot holds the whole session and the upsert is idempotent, so the next capture stores what the failed one missed.
-6. At plugin start, snapshot files that an earlier version left in `spool/` are stored once, then `spool/` and `worker.lock` are removed. A corrupt file is logged and removed.
 
 Message IDs are unique. `seq` is assigned once per session and never changes. A repeated capture updates text that grew (for example a partial assistant message) and adds new messages. Capture failures are logged and never reach the session.
 
@@ -208,7 +205,7 @@ The `context` hook also adds a static `## Agent memory` instruction section to t
 
 Indexes: `(ts)`, `(kind, ts)` and `(session_id, ts)`. Every writer calls `appendLog`. It inserts the row and deletes the rows older than the retention in one transaction, so there is no rotation timer and a failed insert deletes nothing. It never throws. When the table cannot be written (the lock lasts longer than the 250 ms busy timeout, the file is corrupt or missing), it appends one line to `db-errors.log`. A corrupt `ops.db` moves aside (`ops.db.corrupt-<time>`) and a new one starts; a deleted one is recreated. A measured append on a 100,000-row table takes about 0.09 ms (median).
 
-**Migration.** The first open of `ops.db` at schema v3 imports the old `injection_log` and `distill_log` tables, `facts-writes.log` and `agent-memory.log` (lines `[ISO] LEVEL message`) into the `log` table with their times, drops the tables and deletes the files. If the import fails, the old tables are dropped and the data is lost. `memory.db` schema v8 adds the ledger tables, drops any old log tables, and does not carry the old ledger over: a live session might see one findings message again.
+**Migration.** Opening `ops.db` at an older schema drops the old `injection_log` and `distill_log` tables and creates the `log` table. `memory.db` schema v8 adds the ledger tables, drops any old log tables, and does not carry the old ledger over: a live session might see one findings message again.
 
 ### CLI
 

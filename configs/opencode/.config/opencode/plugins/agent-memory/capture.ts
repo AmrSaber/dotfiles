@@ -2,7 +2,6 @@ import type { Plugin } from "@opencode/plugin";
 import { existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { isDisabled, subscribeTurnEnds } from "./events";
-import { ingestLegacySpool } from "./legacy-spool";
 import { lockWithTimeout, tryLock } from "./lock";
 import { logLine } from "./log";
 import { dataDir } from "./paths";
@@ -23,8 +22,6 @@ export async function registerCapture(ctx: Plugin.Context, options: CaptureOptio
   const events = subscribeTurnEnds(ctx, eventController.signal, retryDelayMs, async (event) => {
     if (!isDisabled(process.env.AGENT_MEMORY_CAPTURE)) await capture(ctx, event.data.sessionID);
   });
-
-  if (!isDisabled(process.env.AGENT_MEMORY_CAPTURE)) await ingestLegacySpool();
 
   return async () => {
     eventController.abort();
