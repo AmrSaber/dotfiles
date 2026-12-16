@@ -31,8 +31,13 @@ agent-memory stores every user and assistant message in one SQLite database and 
 | `plugins/agent-memory/gate.ts` | Cheap checks that skip recall, and keyword extraction for the distiller's search. |
 | `plugins/agent-memory/haiku.ts` | Build the recall prompt, parse the JSON reply, call `generate.text`. |
 | `plugins/agent-memory/cutoffs.ts` | `RECALL_CUTOFFS` and `selectInjection`: the ledger filter and the per-kind cutoffs. |
-| `plugins/agent-memory/injection.ts` | Injection rendering and ids, the ledger (`injection_log` reads and writes in `ops.db`), latency stats. |
-| `plugins/agent-memory/ops-db.ts` | Open `ops.db`, move the old run logs out of `memory.db`, never-throwing log writes, retention (`pruneOps`), `ops status`. |
+| `plugins/agent-memory/injection.ts` | Injection rendering and ids, the recall log row, latency stats. |
+| `plugins/agent-memory/ledger.ts` | The recall ledger in `memory.db`: entries, epoch, record, reset, prune. |
+| `plugins/agent-memory/ops-db.ts` | Open `ops.db` and create the `log` table, the shared never-throwing handle with corruption recovery, `ops status`, the retention setting. |
+| `plugins/agent-memory/log.ts` | `appendLog` (the one write path, rotates by age), `logLine`, `queryLogs`, `lastError`. |
+| `plugins/agent-memory/log-text.ts` | The searchable text of each kind of log row. |
+| `plugins/agent-memory/db-errors.ts` | `db-errors.log`: the plain-text fallback for log rows that cannot be written. |
+| `plugins/agent-memory/legacy-logs.ts` | Transition code: import the old log tables and files into the `log` table once. Delete in a later release. |
 | `plugins/agent-memory/model.ts` | Resolve `OC_FAST_MODEL`. |
 | `plugins/agent-memory/flags.ts` | Per-session opt-out flags in the database. |
 | `plugins/agent-memory/events.ts` | Resubscribing event stream shared by capture and recall. |
@@ -48,11 +53,11 @@ agent-memory stores every user and assistant message in one SQLite database and 
 | `plugins/agent-memory/distill-command.ts` | `/memory distill`. |
 | `plugins/agent-memory/distill-prompt.ts` | The distiller prompt (SOP, action protocol, `FACTS_RULES`). |
 | `plugins/agent-memory/facts-paragraphs.ts` | Split a fact file into numbered paragraphs. |
-| `plugins/agent-memory/distill-state.ts` | Watermark and retry state, backoff, pending and due-session queries, `distill_log` (in `ops.db`), status lines, one-time warning. |
+| `plugins/agent-memory/distill-state.ts` | Watermark and retry state, backoff, pending and due-session queries, the distill log row, status lines, one-time warning. |
 | `plugins/agent-memory/episodes.ts` | Insert, search and list episodes. |
 | `plugins/agent-memory/lock.ts` | Non-blocking and timeout `flock` helpers. |
 | `plugins/agent-memory/cli.ts` | Command-line access to all of the above. |
-| `plugins/agent-memory/paths.ts`, `log.ts` | Data locations and the failure log. |
+| `plugins/agent-memory/paths.ts` | Data locations. |
 
 The plugin has no package dependencies. It uses `bun:sqlite`, Node built-ins, and Bun APIs.
 
@@ -61,7 +66,7 @@ The plugin has no package dependencies. It uses `bun:sqlite`, Node built-ins, an
 Facts are Markdown files and are searched directly, with no database index. Each query stats every `.md` file and re-reads only the files whose mtime or size changed; the chunks (one per heading section, at most about 1500 characters) live in an in-memory cache. A manual edit shows on the very next query. Scoring: case-insensitive substring match per term (so "deploy" finds "deployment"), weight 1 + log(count, capped at 5) per matched term, ×1.5 for a match in the path, description or heading, OR by default and AND with `includeAll`. Identifiers also match their split words. Schema v6 drops the old `fact_*` tables. The facts directory is `ORGANIC_FACTS_DIR` (absolute or `~/` path), otherwise `~/.agent-memory/facts/`.
 
 - `facts_search` greps the files. `facts_write` is the only write path: it needs a front-matter `description`, rejects text without a `[source: …, YYYY-MM-DD]` reference with an exact fix message, writes atomically under a lock. A repeated identical write is a no-op. `baseMtime` rejects a write to a file that changed since you read it.
-- Every write appends a JSON line to `~/.agent-memory/facts-writes.log` (time, session, actor, kind, path, mode, hashes, short before and after excerpts). Review it or use `git diff` in the facts repository.
+- Every write adds an `audit` row to the log table in `ops.db` (time, session, actor, kind, path, mode, hashes, short before and after excerpts in `data`). Read it with `cli.ts facts-log` or `cli.ts logs --kind audit`, or use `git diff` in the facts repository. Audit rows rotate with the other logs, so the facts repository is the lasting record.
 - Automatic recall also searches the facts. A fact hit is a pointer (`<path> › <heading>` and a short snippet) that tells the agent which file to open.
 - Facts catalogue and instructions are injected by default. `AGENT_MEMORY_FACTS=off` (or `0`, `no`) stops it. This replaced the `organic-facts` plugin.
 
@@ -74,11 +79,11 @@ The distiller keeps episodes and facts true. It is a small agent loop, not an Op
 - **The loop.** Each reply is one JSON object `{"actions":[...]}` (at most 6 actions; fences and prose around it are tolerated, one repair retry shows the parse error, a second failure aborts the run). The plugin runs the actions and adds the results to the next prompt. Limits: 8 steps, 4 fact changes, 2 removals, results clipped to 6,000 characters, prompt budget about 60,000 characters (oldest results are trimmed first), 60 s per model call, 3 minutes per run.
 - **Actions.** `search_facts`, `read_fact` (numbered paragraphs), `search_memory` (other sessions, read-only), `read_session` (more messages of this session, clipped, tool names only), `write_fact` (`append` or `create`), `replace_fact` and `remove_fact` (one paragraph), and `finish` (the episodes). Paths stay inside the facts directory.
 - **Paragraphs.** A paragraph is a block between blank lines. A heading is its own paragraph and cannot be edited. Each top-level list item is its own paragraph. Replace and remove accept only a paragraph that `read_fact` showed in full during this run (`not_read_in_this_run` otherwise). Under the facts-write lock the paragraph text must still match what was read (`stale_paragraph`), a heading is never touched, a file never loses its last paragraph (`would_empty_file`), and the front matter and every other byte stay as they were. Removals need a reason and the cited messages must share words with the paragraph (`source_unrelated_to_paragraph`).
-- **Change rules.** Code enforces them, the prompt only asks. Every change cites 1 to 4 message IDs that exist, belong to this session and are in the new range of the chunk (`source_outside_new_messages`, `source_in_context_only`). A decision or preference must cite user messages. The plugin adds the dated `[source: <ids> in <session>, <today>]` block to every paragraph that lacks one. Also enforced: no email or phone number, no front matter or headings inside replacements, at most 3,000 characters, a preference that restates (word overlap of 0.6 or more) any line of `User/preferences.md` is dropped, and a near-duplicate append is rejected. Rejections come back to the model as results, so it can fix them; a reply that holds `finish` and a rejected change defers the `finish`. Writes go through `writeFact` and `editParagraph` with actor `distiller`, so every append, replace (mode `replace`, with the old paragraph as `before`) and removal (mode `remove`, with the `reason`) lands in `facts-writes.log`.
+- **Change rules.** Code enforces them, the prompt only asks. Every change cites 1 to 4 message IDs that exist, belong to this session and are in the new range of the chunk (`source_outside_new_messages`, `source_in_context_only`). A decision or preference must cite user messages. The plugin adds the dated `[source: <ids> in <session>, <today>]` block to every paragraph that lacks one. Also enforced: no email or phone number, no front matter or headings inside replacements, at most 3,000 characters, a preference that restates (word overlap of 0.6 or more) any line of `User/preferences.md` is dropped, and a near-duplicate append is rejected. Rejections come back to the model as results, so it can fix them; a reply that holds `finish` and a rejected change defers the `finish`. Writes go through `writeFact` and `editParagraph` with actor `distiller`, so every append, replace (mode `replace`, with the old paragraph as `before`) and removal (mode `remove`, with the `reason`) lands in the audit log.
 - **Episodes** (at most 4 per run): title, 2 to 6 sentence summary, also-known-as keywords, source message IDs. They come from `finish`, are indexed in `episodes_fts`, and rank above facts and messages in recall and in `memory_search`. A run that ends without `finish` (step cap, timeout, parse failure) writes no episode and does not move the watermark. It retries with the backoff below; facts it already wrote stay and show up as `already_recorded` on the retry.
 - **Skips.** Opted-out sessions (children inherit), sessions whose first message starts with "You are a subagent", fewer than 2 new messages, `AGENT_MEMORY_DISTILL=false`, and sessions older than 30 days. Skipped sessions move the watermark, so turning memory on later does not distill what was said while it was off.
-- **Failures.** Retries after 30 s, 2 min, 10 min, 1 h and 6 h. The next failure parks the session as `failed`. `memory_status` and `doctor` list failed sessions, and the next model call gets one `<memory-warning>` naming `agent-memory.log` and `cli.ts doctor`. `cli.ts distill --session ID --force` retries.
-- **Logging.** One `distill_log` row per chunk: timings, steps, model calls, action counts, episodes, facts written, replaced, removed and rejected (with reasons), and a trace of every step with the outcome of each action (at most 20 KB). `cli.ts distill-trace --session ID` prints the last run.
+- **Failures.** Retries after 30 s, 2 min, 10 min, 1 h and 6 h. The next failure parks the session as `failed`. `memory_status` and `doctor` list failed sessions, and the next model call gets one `<memory-warning>` that points to `cli.ts logs --level error` and `cli.ts doctor`. `cli.ts distill --session ID --force` retries.
+- **Logging.** One `distill` log row per chunk: timings, steps, model calls, action counts, episodes, facts written, replaced, removed and rejected (with reasons), and a trace of every step with the outcome of each action (at most 20 KB). `cli.ts distill-trace --session ID` prints the last run.
 
 **`/memory distill`.** Starts the loop for the current session now. It ignores the 5-turn and 30-minute rule but not the per-session lock, retries a session that is in backoff, and replies with a short synthetic message "Distilling...". When the run ends, a second message lists the episodes written and the files appended to, replaced in or removed from, or says "Nothing to record". After `/memory off` the command answers "Distillation is off for this session" and does not run. `cli.ts distill --session ID [--dry-run] [--from-seq N] [--to-seq N]` runs the same code (a dry run reads for real and only reports its changes).
 
@@ -91,16 +96,18 @@ The distiller keeps episodes and facts true. It is a small agent loop, not an Op
 5. Episodes and the watermark commit in one transaction with `UPDATE … WHERE last_seq = ?`. A stale writer changes no row and rolls back.
 6. Facts are written before the commit, under the facts-write lock (two sessions can write one file). A fact whose source block is already in the file is a no-op, so a crash before the commit duplicates nothing on retry. The kernel drops the flock of a dead process.
 
-Tables: `distill_state` (watermark, dirty flag, status, attempts, next try), `episodes` (+ `episodes_fts`), `distill_log` in `ops.db` (one row per chunk).
+Tables: `distill_state` (watermark, dirty flag, status, attempts, next try) and `episodes` (+ `episodes_fts`) in `memory.db`. The run log is in `ops.db`.
 
 ### Data locations
 
 | Path | Content |
 | --- | --- |
-| `~/.agent-memory/memory.db` | SQLite database (WAL mode). Back it up with `cli.ts backup`, which uses `VACUUM INTO`. |
-| `~/.agent-memory/ops.db` | SQLite database (WAL mode) with the two run logs only: `injection_log` and `distill_log`. Disposable and pruned by retention. The S3 backup (`backup-agents-memory`) snapshots `memory.db` only, so `ops.db` is excluded on purpose. |
-| `~/.agent-memory/agent-memory.log` | Capture failures. Plugins have no logger and console output is dropped, so check this file. It trims itself at 1 MB. |
+| `~/.agent-memory/memory.db` | SQLite database with all state: messages, sessions, episodes, the distiller watermark, opt-out flags and the recall ledger. Journal mode TRUNCATE (see "Two databases"). A zero-byte `memory.db-journal` beside it is normal. Back it up with `cli.ts backup`, which uses `VACUUM INTO`. |
+| `~/.agent-memory/ops.db` | SQLite database (WAL mode) with one table, `log`: every log row of the plugin. Rotates by age (180 days). The S3 backup (`backup-agents-memory`) snapshots it with `memory.db`. |
+| `~/.agent-memory/db-errors.log` | Plain-text fallback, used only when a log row cannot be written to `ops.db` (locked too long, corrupt, missing). Append-only; it trims itself at 1 MB. `cli.ts doctor` fails while it holds a line from the last 7 days. |
 | `~/.agent-memory/locks/` | Per-session capture locks and dirty markers, and the other `flock` files. |
+
+Nothing else is persisted outside these files and the Markdown facts.
 
 | Environment variable | Behavior |
 | --- | --- |
@@ -109,7 +116,7 @@ Tables: `distill_state` (watermark, dirty flag, status, attempts, next try), `ep
 | `AGENT_MEMORY_FACTS` | `off`, `0` or `no` stops the facts catalogue and instructions from being injected. On by default. |
 | `ORGANIC_FACTS_DIR` | Facts directory. Default `~/.agent-memory/facts`. |
 | `AGENT_MEMORY_RECALL` | `false`, `0`, or `no` turns automatic recall off for every session. Capture and tools stay on. |
-| `AGENT_MEMORY_OPS_RETENTION_DAYS` | Delete `ops.db` run-log rows older than this many days, at plugin start and then daily. Default 90; `0` keeps everything. |
+| `AGENT_MEMORY_LOG_RETENTION_DAYS` | Rotate log rows older than this many days away on every append. Default 180; `0` keeps everything. |
 | `AGENT_MEMORY_DISTILL` | `false`, `0`, or `no` turns the distiller off. |
 | `AGENT_MEMORY_DISTILL_CONTEXT` | `false`, `0`, or `no` removes the earlier-messages context from the distiller prompt. |
 | `AGENT_MEMORY_DISTILL_CONCURRENCY` | Distiller runs in flight per plugin instance. Default 2, at most 8. |
@@ -165,9 +172,9 @@ The recall worker runs inside the OpenCode server and never blocks a turn. It ad
 
 The numbers come from 136 real prompts judged by one model, with noise of about ±0.3 on the episode cutoff and ±1 to 2.6 on the message cutoff (reports in `notes/agent-memory-calibration/`). With the calibrated cutoffs about 1.4 messages, 2.8 episodes and 0.5 facts passed per prompt in that sample. Recalibrate after the query prompt or the episode index changes. In a replay on the real index most prompts reached the caps (4 facts, 5 episodes, 3 messages), about 4,000 characters per injection.
 
-**The ledger.** The ids already injected into a session, kept in `injection_log` (`ops.db`) so a restart keeps them. A compaction hook writes a `compaction` row, and the ledger then starts empty: the history is summarised, so the findings might be sent again. Facts are keyed by file and heading, not by chunk number. The ledger needs the log: without `ops.db` the plugin falls back to its own memory, which a restart loses.
+**The ledger.** What a session already holds from recall, in the `ledger` table of `memory.db` so a restart keeps it: `session_id`, `epoch`, `item_id`, `kind` (`fact`, `episode` or `message`), `date`, `title`, `snippet` and `injected_at`, with the primary key `(session_id, item_id, epoch)`. Its leading column serves the lookup by session. Rows are written after the synthetic message posts, so a failed post leaves none. A per-session epoch (`ledger_epoch`) starts at 0. A compaction deletes the session's rows and adds 1 to the epoch: the history is summarised, so the findings might be sent again, and the new epoch gives them a new message id. At plugin start the ledger of sessions with no injection for 180 days is deleted. Facts are keyed by file and heading, not by chunk number.
 
-**Delivery.** The message is added with `ctx.session.synthetic` (`delivery: "steer"`, `resume: false`, a short `description` such as "Recall: 2 facts, 1 episode") and an `id` built from the session, the ledger epoch and the sorted hit ids, so a retry adds nothing. It never starts the agent. But an agent that is still running reads it with one more model call, which makes it answer a second time when the message lands during its last answer. So the message waits for a running tool call (a step follows anyway) or for the end of the turn, when it stays in the inbox until the next prompt. After 60 s without a signal it lands anyway. The synthetic message is not captured, not shown to the query step as conversation, and a message that starts with `<recalled-memory` never triggers recall.
+**Delivery.** The message is added with `ctx.session.synthetic` (`delivery: "steer"`, `resume: false`, a short `description` such as "Recall: 2 facts, 1 episode") and an `id` built from the session, the ledger epoch and the sorted hit ids, so a retry in the same epoch adds nothing. It never starts the agent. But an agent that is still running reads it with one more model call, which makes it answer a second time when the message lands during its last answer. So the message waits for a running tool call (a step follows anyway) or for the end of the turn, when it stays in the inbox until the next prompt. After 60 s without a signal it lands anyway. The synthetic message is not captured, not shown to the query step as conversation, and a message that starts with `<recalled-memory` never triggers recall.
 
 **Old entries.** Earlier versions kept findings in the `recalled-memory` instruction entry. Each session removes it once, on its first run (or on `/memory off`).
 
@@ -175,19 +182,37 @@ The `context` hook also adds a static `## Agent memory` instruction section to t
 
 **Opt-out.** `/memory off`, `/memory on`, `/memory status`, or `/memory` alone to toggle. The flag lives in the `session_flags` table, so it survives restarts. Off stops recall; messages already in the history stay. Capture and the tools stay on. A subagent follows its parent's flag unless it has its own. The command answers through a synthetic message that starts no model turn.
 
-**Latency policy.** `total_ms` runs from the trigger to the message being ready, without the time it waited for a safe moment. From 1,000 to 2,000 ms, the next model call gets a `<memory-warning>` telling the agent to mention the slowness once. Above 2,000 ms the warning is stronger. Each severity shows once per session. Three failures in a row (model error, unparseable reply, failed send) stage a one-time warning that names `agent-memory.log` and `cli.ts doctor`. The worker itself times out after 15 s.
+**Latency policy.** The run time (`duration_ms` in the log row) is the time from the trigger to the message being ready, without the time it waited for a safe moment. From 1,000 to 2,000 ms, the next model call gets a `<memory-warning>` telling the agent to mention the slowness once. Above 2,000 ms the warning is stronger. Each severity shows once per session. Three failures in a row (model error, unparseable reply, failed send) stage a one-time warning that points to `cli.ts logs --level error` and `cli.ts doctor`. The worker itself times out after 15 s.
 
-**`injection_log`** (in `ops.db`). Every worker run writes one row: trigger (`prompt`, or `compaction` for a ledger reset; older rows can also hold `turn_end`), timings (`haiku_ms`, `search_ms`, `total_ms`), `skipped_reason` (`haiku_skip`, `no_hits`, `already_shown`, `below_cutoff`, `superseded`, and the gate reasons), `query_json` (terms, `fetched`, `fresh` after the ledger, `passed` per kind, `ledgerSize`, `deferredMs`, `delivery`), `hit_ids_json` and `hits_json` (what was injected; the ledger is rebuilt from these rows), `injected_chars`, `landed_before_turn_end`, and `error`. The `kept_ids_json` and `new_ids_json` columns of older rows are unused. `memory_status` and `cli.ts injections` summarize it.
+**Recall log rows.** Every worker run adds one `recall` row (`ts` is the trigger time, `duration_ms` the run time, `ref` the prompt message id). Its `data` holds the trigger, `haikuMs`, `searchMs`, `landedAt`, `skippedReason` (`haiku_skip`, `no_hits`, `already_shown`, `below_cutoff`, `superseded`, and the gate reasons), `query` (terms, `fetched`, `fresh` after the ledger, `passed` per kind, `ledgerSize`, `deferredMs`, `delivery`), `hitIds`, `injectedChars`, `landedBeforeTurnEnd` and `error`. `memory_status` and `cli.ts injections` summarize them.
 
 ### Two databases
 
-`memory.db` holds the messages, sessions, episodes, the distiller watermark (`distill_state`) and the opt-out flags. `ops.db` holds the two run logs. A log write that fails is logged once and skipped, so a missing, locked or corrupt `ops.db` never breaks recall or distillation. A corrupt file moves aside (`ops.db.corrupt-<time>`) and a new one starts. If `ops.db` or a row is gone, a restart finds an empty ledger, so findings already in the history can be sent again.
+`memory.db` holds everything that must persist as state: messages, sessions, episodes, the distiller watermark (`distill_state`), the opt-out flags (`session_flags`), the recall ledger (`ledger`, `ledger_epoch`) and `meta`. `ops.db` holds logs only. If `ops.db` is lost or set aside, nothing but history is gone.
 
-On open, `memory.db` (schema v7) copies any `injection_log` and `distill_log` rows it still has into `ops.db` by id, checks the counts and then drops the old tables. If the copy fails, the old tables stay and the next open retries. An older plugin process that keeps writing the old tables is picked up on the next open.
+**Journal modes.** `memory.db` uses `journal_mode = TRUNCATE`: a single file, with a rollback journal that SQLite empties after each commit (so a zero-byte `memory.db-journal` stays). There are no `-wal` and `-shm` files to copy. Only WAL is stored in the file, so `openDb` sets TRUNCATE on every writable connection. Leaving WAL needs exclusive access: the first open waits up to 500 ms for other connections. If it still cannot switch, it logs one warning and keeps WAL, and the next open without other connections switches. `synchronous` stays at the default (FULL), because NORMAL is unsafe against power loss in rollback mode. The cost is that readers and writers in different processes block each other: a writer waits for readers to finish and a reader waits while a writer commits. In the shared server a wait blocks the event loop for at most the busy timeout (250 ms) per call. Capture and the ledger write retry a busy write twice, 500 ms apart, without blocking. A reader in another process that holds the file for several seconds makes those writes wait. A private-server test with a 4-second read lock showed one 250 ms stall per blocked call and a capture that healed on its retry. `ops.db` stays in WAL, so a log write never waits for a reader. `cli.ts doctor` reads the stored mode from the file header.
+
+**The log table.** One table holds every kind of row.
+
+| Column | Meaning |
+| --- | --- |
+| `id` | Integer primary key. |
+| `ts` | Time in milliseconds. Rotation deletes rows older than the retention. |
+| `kind` | `recall` (one row per recall run), `distill` (one per distiller chunk, with the trace in `data`), `audit` (each facts change, with the before and after excerpts in `data`) or `diag` (a message of the plugin itself). |
+| `level` | `info`, `warn` or `error`. |
+| `session_id` | The session, when there is one. |
+| `ref` | What the row is about: a message id, a file path or a message range. |
+| `duration_ms` | Run time of recall and distill rows. |
+| `text` | Human-readable and searchable. An FTS5 index (`log_fts`) covers it. |
+| `data` | JSON with the typed fields of the kind. |
+
+Indexes: `(ts)`, `(kind, ts)` and `(session_id, ts)`. Every writer calls `appendLog`. It inserts the row and deletes the rows older than the retention in one transaction, so there is no rotation timer and a failed insert deletes nothing. It never throws. When the table cannot be written (the lock lasts longer than the 250 ms busy timeout, the file is corrupt or missing), it appends one line to `db-errors.log`. A corrupt `ops.db` moves aside (`ops.db.corrupt-<time>`) and a new one starts; a deleted one is recreated. A measured append on a 100,000-row table takes about 0.09 ms (median).
+
+**Migration.** The first open of `ops.db` at schema v3 imports the old `injection_log` and `distill_log` tables, `facts-writes.log` and `agent-memory.log` (lines `[ISO] LEVEL message`) into the `log` table with their times, drops the tables and deletes the files. If the import fails, the old tables are dropped and the data is lost. `memory.db` schema v8 adds the ledger tables, drops any old log tables, and does not carry the old ledger over: a live session might see one findings message again.
 
 ### CLI
 
-Run from this directory. Add `--json` for machine output and `--db PATH` to use another database.
+Run from this directory. Add `--json` for machine output and `--db PATH` to use another database. `logs` prints the latest matching rows, oldest first; `--search` needs every word in the row text. `ops prune` deletes rows older than the retention (or `--days N`) and vacuums the file.
 
 ```sh
 bun plugins/agent-memory/cli.ts search gerrit ssh port --since 30d --limit 5
@@ -198,6 +223,8 @@ bun plugins/agent-memory/cli.ts status
 bun plugins/agent-memory/cli.ts backfill --from-opencode --from-palace
 bun plugins/agent-memory/cli.ts backup ~/backups/memory.db
 bun plugins/agent-memory/cli.ts injections --limit 20
+bun plugins/agent-memory/cli.ts logs --kind recall --since 2d --limit 20
+bun plugins/agent-memory/cli.ts logs --level error --search "database locked"
 bun plugins/agent-memory/cli.ts ops status
 bun plugins/agent-memory/cli.ts ops prune --days 30
 bun plugins/agent-memory/cli.ts distill --session <id> [--dry-run [--from-seq N] [--to-seq N]] [--force]
