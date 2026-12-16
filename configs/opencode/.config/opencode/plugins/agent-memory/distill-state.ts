@@ -1,7 +1,6 @@
 import type { Database } from "bun:sqlite";
 import { isOff, positiveNumber } from "./env";
 import { appendLog, queryLogs } from "./log";
-import { distillText } from "./log-text";
 import { CLI_PATH } from "./paths";
 import { hasTable } from "./sqlite";
 import { DAY_MS } from "./time";
@@ -158,6 +157,12 @@ export function insertLog(row: DistillLogInput) {
     kind: "distill", level: row.error ? "error" : "info", ts: startedAt, sessionId, ref: `${row.fromSeq ?? "?"}-${row.toSeq ?? "?"}`, durationMs: ms,
     text: distillText(row), data: { ...rest, trace },
   });
+}
+
+function distillText(run: DistillLogInput): string {
+  const range = `messages ${run.fromSeq ?? "?"}-${run.toSeq ?? "?"}`;
+  if (run.error) return `distill of ${range} failed: ${run.error.slice(0, 300)}`;
+  return `distill of ${range}: ${run.episodes} episode(s), ${run.factsWritten} fact(s) written, ${run.factsRejected} rejected`;
 }
 
 // The trace is a JSON string; keep it as JSON in the row, and as text when it is not.

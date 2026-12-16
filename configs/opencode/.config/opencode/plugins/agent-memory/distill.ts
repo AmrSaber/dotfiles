@@ -133,7 +133,9 @@ async function runIteration(db: Database, deps: DistillDeps, sessionID: string, 
   const skip = skipReason(db, sessionID);
   if (skip) {
     if (!options.dryRun) recordSkipped(db, sessionID, skip, maxSeq(db, sessionID), now());
-    return skipped(total, skip);
+    total.status = "skipped";
+    total.reason = skip;
+    return false;
   }
   if (options.force && !options.dryRun) resetState(db, sessionID);
 
@@ -174,12 +176,6 @@ async function runIteration(db: Database, deps: DistillDeps, sessionID: string, 
     if (!options.dryRun) insertLog({ ...logBase(sessionID, chunk, started, now()), ...logStats(result) });
   }
   return true;
-}
-
-function skipped(total: SessionResult, reason: string): false {
-  total.status = "skipped";
-  total.reason = reason;
-  return false;
 }
 
 // Opt-out and subagent skips move the watermark, so turning memory back on never distills what was said while it was off.

@@ -32,11 +32,10 @@ agent-memory stores every user and assistant message in one SQLite database and 
 | `plugins/agent-memory/gate.ts` | Cheap checks that skip recall, and keyword extraction for the distiller's search. |
 | `plugins/agent-memory/haiku.ts` | Build the recall prompt, parse the JSON reply, call `generate.text`. |
 | `plugins/agent-memory/cutoffs.ts` | `RECALL_CUTOFFS` and `selectInjection`: the ledger filter and the per-kind cutoffs. |
-| `plugins/agent-memory/injection.ts` | Injection rendering and ids, the recall log row, latency stats. |
+| `plugins/agent-memory/injection.ts` | Injection rendering and ids, the recall log row and its text, latency stats. |
 | `plugins/agent-memory/ledger.ts` | The recall ledger in `memory.db`: entries, epoch, record, reset, prune. |
 | `plugins/agent-memory/ops-db.ts` | Open `ops.db` and create the `log` table, the shared never-throwing handle with corruption recovery, `ops status`, the retention setting. |
 | `plugins/agent-memory/log.ts` | `appendLog` (the one write path, rotates by age), `logLine`, `queryLogs`, `lastError`. |
-| `plugins/agent-memory/log-text.ts` | The searchable text of each kind of log row. |
 | `plugins/agent-memory/db-errors.ts` | `db-errors.log`: the plain-text fallback for log rows that cannot be written. |
 | `plugins/agent-memory/model.ts` | Resolve `OC_FAST_MODEL`. |
 | `plugins/agent-memory/flags.ts` | Per-session opt-out flags in the database. |

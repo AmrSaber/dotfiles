@@ -4,7 +4,6 @@ import { parseFrontMatter, sha } from "./facts";
 import { splitParagraphs } from "./facts-paragraphs";
 import { lockWithTimeout } from "./lock";
 import { appendLog, logLine } from "./log";
-import { auditText } from "./log-text";
 import { factsLockPath } from "./paths";
 
 export interface WriteFactInput {
@@ -31,9 +30,12 @@ const EXCERPT_CHARS = 1000;
 const fail = (error: string, fix: string): Rejected => ({ ok: false, error, fix });
 
 export async function writeFact(input: WriteFactInput): Promise<WriteFactResult> {
-  const checked = checkInput(input);
-  if (!checked.ok) return checked;
-  return underFactsLock(() => apply(input, checked.absolute));
+  const located = checkPath(input.root, input.path);
+  if (!located.ok) return located;
+  if (!SOURCE.test(input.content)) {
+    return fail("The content has no source reference.", "Add `[source: URL, repository path, or message reference, YYYY-MM-DD]` next to the new text. No source means no fact.");
+  }
+  return underFactsLock(() => apply(input, located.absolute));
 }
 
 // One writer at a time: the distiller of two sessions, or an agent and a distiller, can write the same file.
@@ -94,15 +96,6 @@ function removeBlock(text: string, target: { start: number; end: number }): stri
   const before = text.slice(0, target.start);
   const after = text.slice(target.end).replace(/^\n+/, "");
   return before && after ? `${before}${after}` : `${before}${after}`.replace(/\s*$/, "\n");
-}
-
-function checkInput(input: WriteFactInput): { ok: true; absolute: string } | Rejected {
-  const located = checkPath(input.root, input.path);
-  if (!located.ok) return located;
-  if (!SOURCE.test(input.content)) {
-    return fail("The content has no source reference.", "Add `[source: URL, repository path, or message reference, YYYY-MM-DD]` next to the new text. No source means no fact.");
-  }
-  return located;
 }
 
 // A path must stay inside the facts directory, be a visible Markdown file and not go through a symlink.
@@ -259,4 +252,10 @@ function record(input: AuditMeta, before: string | undefined, after: string) {
   } catch (error) {
     logLine("ERROR", `facts audit failed: ${String(error)}`);
   }
+}
+
+function auditText(entry: { actor: string; kind: string; mode: string; path: string; paragraph?: number; reason?: string; before: string; after: string }): string {
+  const where = `${entry.path}${entry.paragraph === undefined ? "" : ` ¶${entry.paragraph}`}`;
+  const change = [entry.before && `- ${entry.before.slice(0, 200)}`, entry.after && `+ ${entry.after.slice(0, 200)}`].filter(Boolean).join(" ");
+  return `${entry.actor} ${entry.mode} ${entry.kind} ${where}${entry.reason ? ` (${entry.reason})` : ""}: ${change}`.replace(/\s+/g, " ").trim();
 }

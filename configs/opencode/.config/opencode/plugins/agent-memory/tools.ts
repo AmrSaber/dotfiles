@@ -8,7 +8,7 @@ import { writeFact } from "./facts-write";
 import { recallStatusLines } from "./injection";
 import { opsReader, opsStatusLine } from "./ops-db";
 import { isoMinute } from "./time";
-import { context, getMessage, listSessions, parseTime, search, status, type StoredMessage } from "./search";
+import { clamp, context, getMessage, listSessions, parseTime, search, status, type StoredMessage } from "./search";
 
 const MAX_OUTPUT_CHARS = 12_000;
 
@@ -74,7 +74,7 @@ function definitions(): Array<{
       run: (input: any) => readDb((db) => {
         const query = { ...input, since: parseTime(input.since), before: parseTime(input.before) };
         const kind = input.kind ?? "all";
-        const limit = Math.min(100, Math.max(1, Math.floor(input.limit ?? 10)));
+        const limit = clamp(input.limit ?? 10, 1, 100);
         // Episodes only come with the first page of "all", so paging with offset walks through messages.
         const episodes = kind !== "messages" && !(kind === "all" && input.offset) ? searchEpisodes(db, { ...query, limit: kind === "all" ? Math.min(5, limit) : limit, offset: kind === "episodes" ? input.offset : 0 }) : [];
         const messages = kind === "episodes" ? [] : search(db, { ...query, limit: Math.max(1, limit - episodes.length) });

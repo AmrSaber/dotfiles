@@ -62,17 +62,11 @@ export function search(db: Database, input: SearchInput): Hit[] {
 
   const where: string[] = ["messages_fts MATCH ?"];
   const params: Array<string | number> = [match];
-  const addIn = (column: string, values: string[] | undefined) => {
-    if (!values?.length) return;
-    where.push(`${column} IN (${values.map(() => "?").join(",")})`);
-    params.push(...values);
-  };
-  addIn("m.session_id", input.sessionIds);
-  addIn("m.role", input.roles);
-  if (input.excludeSession) { where.push("m.session_id != ?"); params.push(input.excludeSession); }
-  if (input.since !== undefined) { where.push("m.ts >= ?"); params.push(input.since); }
-  if (input.before !== undefined) { where.push("m.ts < ?"); params.push(input.before); }
-  if (input.directory) { where.push("s.directory LIKE ? ESCAPE '\\'"); params.push(`${escapeLike(input.directory)}%`); }
+  scopeFilters(input, { session: "m.session_id", ts: "m.ts" }, where, params);
+  if (input.roles?.length) {
+    where.push(`m.role IN (${input.roles.map(() => "?").join(",")})`);
+    params.push(...input.roles);
+  }
   if (input.recallOnly) where.push(RECALL_FILTER);
 
   const cap = input.perSessionCap ?? 3;
@@ -226,6 +220,18 @@ export function makeSnippet(text: string, terms: string[]): string {
   return `${start > 0 ? "…" : ""}${flat.slice(start, end)}${end < flat.length ? "…" : ""}`;
 }
 
+// The filters that messages and episodes share. `session` and `ts` name the columns of the searched table; `s` is the session row.
+export function scopeFilters(input: SearchInput, column: { session: string; ts: string }, where: string[], params: Array<string | number>) {
+  if (input.sessionIds?.length) {
+    where.push(`${column.session} IN (${input.sessionIds.map(() => "?").join(",")})`);
+    params.push(...input.sessionIds);
+  }
+  if (input.excludeSession) { where.push(`${column.session} != ?`); params.push(input.excludeSession); }
+  if (input.since !== undefined) { where.push(`${column.ts} >= ?`); params.push(input.since); }
+  if (input.before !== undefined) { where.push(`${column.ts} < ?`); params.push(input.before); }
+  if (input.directory) { where.push("s.directory LIKE ? ESCAPE '\\'"); params.push(`${escapeLike(input.directory)}%`); }
+}
+
 function toStored(row: any): StoredMessage {
   return { id: row.id, sessionId: row.session_id, seq: row.seq, role: row.role, ts: row.ts, text: row.text, tools: JSON.parse(row.tools || "[]") };
 }
@@ -234,6 +240,6 @@ function escapeLike(text: string): string {
   return text.replace(/[\\%_]/g, (char) => `\\${char}`);
 }
 
-function clamp(value: number, min: number, max: number): number {
+export function clamp(value: number, min: number, max: number): number {
   return Math.min(max, Math.max(min, Math.floor(value)));
 }

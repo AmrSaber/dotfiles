@@ -3,7 +3,6 @@ import { join } from "node:path";
 import { isOff } from "./env";
 import { sha } from "./facts";
 import { appendLog, queryLogs } from "./log";
-import { recallText } from "./log-text";
 import type { Hit } from "./search";
 import { hasTable } from "./sqlite";
 import { isoDay } from "./time";
@@ -115,6 +114,15 @@ function oneLine(text: string): string {
 export function insertRun(run: RunRecord) {
   const { sessionId, messageId, startedAt, totalMs, ...data } = run;
   appendLog({ kind: "recall", level: run.error ? "error" : "info", ts: startedAt, sessionId, ref: messageId, durationMs: totalMs, text: recallText(run), data });
+}
+
+// The searchable text of a recall row names the trigger and the outcome.
+function recallText(run: RunRecord): string {
+  const terms = (run.query as { fts?: unknown } | null | undefined)?.fts;
+  const suffix = Array.isArray(terms) && terms.length ? `; terms: ${terms.join(" ")}` : "";
+  if (run.error) return `${run.trigger} recall failed: ${run.error.slice(0, 300)}${suffix}`;
+  if (run.skippedReason) return `${run.trigger} recall skipped (${run.skippedReason})${suffix}`;
+  return `${run.trigger} recall injected ${run.hitIds?.length ?? 0} item(s): ${(run.hitIds ?? []).join(", ")}${suffix}`;
 }
 
 export interface RunRow extends RunRecord {

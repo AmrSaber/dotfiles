@@ -212,7 +212,10 @@ export async function registerRecall(ctx: Plugin.Context, options: RecallOptions
     const current = ledgerFor(sessionID);
     const selection = selectInjection(fetchPool(sessionID, query.fts), current, query.fts.length, cutoffs);
     const searchMs = now() - searchStart;
-    const logged = { fts: query.fts, ledgerSize: current.length, fetched: selection.fetched, fresh: selection.fresh, passed: passedCounts(selection) };
+    const logged = {
+      fts: query.fts, ledgerSize: current.length, fetched: selection.fetched, fresh: selection.fresh,
+      passed: { facts: selection.facts.length, episodes: selection.episodes.length, messages: selection.messages.length },
+    };
     if (isStale(state, job)) return { haikuMs, searchMs, query: logged, skippedReason: "superseded" };
 
     const hits = [...selection.facts, ...selection.episodes, ...selection.messages];
@@ -236,7 +239,8 @@ export async function registerRecall(ctx: Plugin.Context, options: RecallOptions
     const epoch = ledgerEpoch(writer(), sessionID);
     await ctx.session.synthetic({ sessionID, text, description, delivery: "steer", resume: false, id: injectionId(sessionID, epoch, ids) });
     const landedAt = now();
-    await holdInLedger(sessionID, epoch, hits);
+    // The message is already in the session, so a write that still fails only risks sending the same findings again.
+    await writeWithRetry("ledger write", () => recordInjection(writer(), sessionID, epoch, hits, now()));
     return { ...timing, query: { ...(timing.query as object), deferredMs }, deferredMs, hitIds: ids, injectedChars: text.length, landedAt };
   }
 
@@ -280,11 +284,6 @@ export async function registerRecall(ctx: Plugin.Context, options: RecallOptions
       logLine("ERROR", `ledger read failed: ${String(error)}`);
       return [];
     }
-  }
-
-  // The message is already in the session, so a write that still fails only risks sending the same findings again.
-  async function holdInLedger(sessionID: string, epoch: number, hits: StoredHit[]) {
-    await writeWithRetry("ledger write", () => recordInjection(writer(), sessionID, epoch, hits, now()));
   }
 
   function onCompaction(sessionID: string) {
@@ -458,10 +457,6 @@ export async function registerRecall(ctx: Plugin.Context, options: RecallOptions
     }
     return writeHandle;
   }
-}
-
-function passedCounts(selection: Selection) {
-  return { facts: selection.facts.length, episodes: selection.episodes.length, messages: selection.messages.length };
 }
 
 function sum(counts: { messages: number; episodes: number; facts: number }): number {
