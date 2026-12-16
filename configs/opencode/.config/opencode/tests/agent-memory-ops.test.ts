@@ -11,10 +11,9 @@ import { closeOps, insertEntry, openOpsDb, opsHandle, retentionDays } from "../p
 import { schemaVersion } from "../plugins/agent-memory/sqlite";
 import { dbErrorsPath, opsDbPath } from "../plugins/agent-memory/paths";
 import { registerTools } from "../plugins/agent-memory/tools";
-import { diagLines, useScratchDir } from "./agent-memory-helpers";
+import { DAY, diagLines, useScratchDir } from "./agent-memory-helpers";
 
 const scratch = useScratchDir();
-const DAY = 86_400_000;
 const CLI = join(import.meta.dir, "../plugins/agent-memory/cli.ts");
 
 const tablesOf = (db: Database) => (db.query("SELECT name FROM sqlite_master WHERE type IN ('table', 'view')").all() as Array<{ name: string }>).map((r) => r.name);

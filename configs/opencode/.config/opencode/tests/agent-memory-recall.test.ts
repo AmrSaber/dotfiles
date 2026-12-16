@@ -1,7 +1,6 @@
 process.env.AGENT_MEMORY_SLOW_MS = "1000";
 process.env.AGENT_MEMORY_LIMIT_MS = "2000";
-import { afterEach, beforeEach, expect, test } from "bun:test";
-import { readFileSync } from "node:fs";
+import { beforeEach, expect, test } from "bun:test";
 import { join } from "node:path";
 import { appendLog } from "../plugins/agent-memory/log";
 import { ledgerEntries, ledgerEpoch } from "../plugins/agent-memory/ledger";
@@ -16,16 +15,11 @@ import { resolveFastModel } from "../plugins/agent-memory/model";
 import { registerRecall } from "../plugins/agent-memory/recall";
 import { RECALL_CUTOFFS, selectInjection } from "../plugins/agent-memory/cutoffs";
 import { writeFact } from "../plugins/agent-memory/facts-write";
-import { auditEntries, diagLines, logRowsOf, useScratchDir } from "./agent-memory-helpers";
+import { diagLines, useCleanups, useScratchDir } from "./agent-memory-helpers";
 
 const scratch = useScratchDir();
-const cleanups: Array<() => Promise<void>> = [];
-const savedEnv = { ...process.env };
+const cleanups = useCleanups();
 beforeEach(() => { delete process.env.AGENT_MEMORY_RECALL; delete process.env.OC_FAST_MODEL; });
-afterEach(async () => {
-  await Promise.all(cleanups.splice(0).map((stop) => stop()));
-  process.env = { ...savedEnv };
-});
 
 // ---- pure helpers ----------------------------------------------------------------------------
 
@@ -270,18 +264,6 @@ function fakeContext(options: { parentID?: string; sessions?: Record<string, { p
     },
   };
   return ctx;
-}
-
-async function start(ctx: any, options: any = {}) {
-  cleanups.push(await registerRecall(ctx, { now: () => ctx.clock.t, ...options }));
-}
-
-async function waitFor(check: () => boolean, ms = 2000) {
-  const end = Date.now() + ms;
-  while (!check()) {
-    if (Date.now() > end) throw new Error("timed out waiting");
-    await new Promise((r) => setTimeout(r, 2));
-  }
 }
 
 async function start(ctx: any, options: any = {}) {
@@ -779,7 +761,7 @@ test("unparseable Haiku output is logged as a failure and changes nothing", asyn
   expect(ctx.synthetic).toHaveLength(0);
 });
 
-test("the context hook adds the agent instructions and nothing else, and fails open when the database is unavailable", async () => {
+test("the context hook adds the agent instructions and nothing else", async () => {
   seedPast();
   const ctx = fakeContext();
   ctx.replies.push({ ...gerritReply, hold: 5000 });

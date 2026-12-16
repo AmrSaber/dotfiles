@@ -4,32 +4,27 @@ import { dirname, join } from "node:path";
 import { ledgerEntries } from "../plugins/agent-memory/ledger";
 import { openDb, SCHEMA_VERSION, upsertMessages } from "../plugins/agent-memory/db";
 import { schemaVersion } from "../plugins/agent-memory/sqlite";
-import { chunkMessages, distillSession, loadContext, type StoredRow } from "../plugins/agent-memory/distill";
+import { chunkMessages, distillSession, loadContext } from "../plugins/agent-memory/distill";
+import type { SessionRow } from "../plugins/agent-memory/distill-actions";
 import { registerDistill } from "../plugins/agent-memory/distill-triggers";
 import {
-  BACKOFF_MS, distillStatusLines, distillSummary, getState, pendingSessions, resetDistillWarning, takeDistillWarning,
+  BACKOFF_MS, distillStatusLines, distillSummary, pendingSessions, resetDistillWarning, takeDistillWarning,
 } from "../plugins/agent-memory/distill-state";
 import { listEpisodes, searchEpisodes } from "../plugins/agent-memory/episodes";
-import { factsDirectory } from "../plugins/agent-memory/facts";
 import { FACTS_RULES } from "../plugins/agent-memory/facts-rules";
 import { writeFlag } from "../plugins/agent-memory/flags";
 import { renderInjection } from "../plugins/agent-memory/injection";
 import { registerRecall } from "../plugins/agent-memory/recall";
 import { registerTools } from "../plugins/agent-memory/tools";
-import { auditEntries, diagLines, logRowsOf, useScratchDir } from "./agent-memory-helpers";
+import { auditEntries, logRowsOf, root, useCleanups, useScratchDir } from "./agent-memory-helpers";
 import {
-  append, episode, episodeCount, eventsContext, fact, fakeDeps, logRows, mid, opsQuery, query, reply, root, seed, seedTexts, setWatermark, state, today, waitFor,
+  append, episode, episodeCount, eventsContext, fact, fakeDeps, logRows, mid, query, reply, seed, seedTexts, setWatermark, state, today, waitFor,
   type FakeEvents,
 } from "./agent-memory-distill-helpers";
 
 const scratch = useScratchDir();
-const cleanups: Array<() => Promise<void>> = [];
-const savedEnv = { ...process.env };
-afterEach(async () => {
-  await Promise.all(cleanups.splice(0).map((stop) => stop()));
-  process.env = { ...savedEnv };
-  resetDistillWarning();
-});
+const cleanups = useCleanups();
+afterEach(() => resetDistillWarning());
 
 
 async function startDistill(events: FakeEvents, options: Record<string, unknown>) {
@@ -39,7 +34,7 @@ async function startDistill(events: FakeEvents, options: Record<string, unknown>
 }
 
 test("chunking splits on message boundaries by size and shows tool names only", () => {
-  const rows: StoredRow[] = Array.from({ length: 10 }, (_, i) => ({
+  const rows: SessionRow[] = Array.from({ length: 10 }, (_, i) => ({
     id: `m${i}`, seq: i + 1, role: "user", ts: 0, text: "x".repeat(500), tools: i === 3 ? [{ name: "bash", summary: "SECRET" } as any, { name: "bash" }] : [],
   }));
   const chunks = chunkMessages(rows, 1200);
@@ -160,9 +155,9 @@ test("failures back off 30 s, 2 min, 10 min, 1 h, 6 h, then park the session as 
   expect((await distillSession(deps, "sa")).status).toBe("failed");
   expect(deps.calls).toHaveLength(calls);
   const db = openDb();
-  const summary = distillSummary(db);
+  const summary = distillSummary(db, undefined);
   expect(summary.failed).toMatchObject([{ sessionId: "sa", error: "boom" }]);
-  expect(distillStatusLines(db).join("\n")).toContain("1 failed");
+  expect(distillStatusLines(db, undefined).join("\n")).toContain("1 failed");
   expect(pendingSessions(db, t, {})).toEqual([]);
   expect(pendingSessions(db, t, { all: true })).toHaveLength(1);
   db.close();

@@ -1,15 +1,14 @@
-import { afterEach, expect, test } from "bun:test";
-import { mkdir, readdir, readFile, writeFile } from "node:fs/promises";
+import { expect, test } from "bun:test";
+import { readdir } from "node:fs/promises";
 import { join } from "node:path";
 import { Database } from "bun:sqlite";
 import { captureNow, registerCapture } from "../plugins/agent-memory/capture";
 import { openDb } from "../plugins/agent-memory/db";
 import { dataDir } from "../plugins/agent-memory/paths";
-import { auditEntries, diagLines, logRowsOf, useScratchDir } from "./agent-memory-helpers";
+import { diagLines, useCleanups, useScratchDir } from "./agent-memory-helpers";
 
 const scratch = useScratchDir();
-const cleanups: Array<() => Promise<void>> = [];
-afterEach(async () => { await Promise.all(cleanups.splice(0).map((stop) => stop())); });
+const cleanups = useCleanups();
 
 const messages = () => [
   { type: "user", id: "msg_1", time: { created: 1000 }, text: "  deploy the thing  " },
@@ -174,7 +173,7 @@ function pausedContext() {
   let release!: () => void;
   const gate = new Promise<void>((resolve) => { release = resolve; });
   const state = { reads: 0, started: Promise.withResolvers<void>() };
-  ctx.session.context = async (args: any) => {
+  ctx.session.context = async () => {
     state.reads++;
     const copy = [...(await read())];
     if (state.reads === 1) { state.started.resolve(); await gate; }

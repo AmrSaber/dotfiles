@@ -1,5 +1,6 @@
 import { afterEach, beforeEach } from "bun:test";
 import { mkdtemp, rm } from "node:fs/promises";
+import { factsDirectory } from "../plugins/agent-memory/facts";
 import { queryLogs, type LogRow } from "../plugins/agent-memory/log";
 import { opsReader } from "../plugins/agent-memory/ops-db";
 import { join } from "node:path";
@@ -24,6 +25,21 @@ export function useScratchDir(): { dir: () => string } {
   });
   return { dir: () => dir };
 }
+
+// Stoppers pushed to the returned list run after each test, and the environment variables the test set are restored.
+export function useCleanups(): Array<() => Promise<void>> {
+  const cleanups: Array<() => Promise<void>> = [];
+  const savedEnv = { ...process.env };
+  afterEach(async () => {
+    await Promise.all(cleanups.splice(0).map((stop) => stop()));
+    process.env = { ...savedEnv };
+  });
+  return cleanups;
+}
+
+export const DAY = 86_400_000;
+
+export const root = () => factsDirectory();
 
 // The log rows of one kind, oldest first, read through a separate connection like the CLI does.
 export function logRowsOf(kind: string): LogRow[] {

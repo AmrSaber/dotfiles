@@ -1,4 +1,4 @@
-import { afterEach, expect, test } from "bun:test";
+import { expect, test } from "bun:test";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { openDb } from "../plugins/agent-memory/db";
@@ -9,19 +9,14 @@ import { dueSessions, pendingTurns } from "../plugins/agent-memory/distill-state
 import { registerDistill } from "../plugins/agent-memory/distill-triggers";
 import { writeFlag } from "../plugins/agent-memory/flags";
 import { registerRecall } from "../plugins/agent-memory/recall";
-import { auditEntries, diagLines, logRowsOf, useScratchDir } from "./agent-memory-helpers";
+import { auditEntries, root, useCleanups, useScratchDir } from "./agent-memory-helpers";
 import {
-  actions, append, episode, episodeCount, eventsContext, fact, fakeDeps, finish, logRows, mid, root, seed, seedTexts, setWatermark, state, today, waitFor,
+  actions, append, episode, episodeCount, eventsContext, fact, fakeDeps, finish, logRows, mid, seed, seedTexts, setWatermark, state, today, waitFor,
   type FakeEvents,
 } from "./agent-memory-distill-helpers";
 
 const scratch = useScratchDir();
-const cleanups: Array<() => Promise<void>> = [];
-const savedEnv = { ...process.env };
-afterEach(async () => {
-  await Promise.all(cleanups.splice(0).map((stop) => stop()));
-  process.env = { ...savedEnv };
-});
+const cleanups = useCleanups();
 
 const GATEWAY = "Tools/gateway.md";
 const STALE = "- mcp-gateway-inject writes the servers list into the prompt in an unstable order, so the prompt cache misses. [source: a/b.md, 2026-12-10]";
@@ -138,7 +133,7 @@ test("a paragraph that changed between the read and the replace is stale, and wo
   const text = "mcp-gateway-inject writes the servers list into the prompt, sorted by name, so the cache hits.";
   const deps = fakeDeps([
     actions(read()),
-    (prompt) => { writeFileSync(file, readFileSync(file, "utf8").replace("unstable order", "unstable order (edited by hand)")); return actions(replace(2, text)); },
+    () => { writeFileSync(file, readFileSync(file, "utf8").replace("unstable order", "unstable order (edited by hand)")); return actions(replace(2, text)); },
     actions(replace(2, text)),
     actions(read()),
     actions(replace(2, text)),
