@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, readFileSync, statSync, symlinkSync, unlinkSync,
 import { dirname, join } from "node:path";
 import { openDb, SCHEMA_VERSION } from "../plugins/agent-memory/db";
 import { schemaVersion } from "../plugins/agent-memory/sqlite";
-import { chunkBody, factsDirectory, listFacts, parseFrontMatter, searchFacts, CHUNK_CHARS } from "../plugins/agent-memory/facts";
+import { chunkBody, factsDirectory, listFacts, parseFrontMatter, readFactFile, searchFacts, CHUNK_CHARS } from "../plugins/agent-memory/facts";
 import { agentInstructions, FACTS_RULES, renderCatalogue } from "../plugins/agent-memory/facts-rules";
 import { writeFact } from "../plugins/agent-memory/facts-write";
 import { injectFacts } from "../plugins/agent-memory/index";
@@ -123,6 +123,13 @@ test("search ranks more matched terms and heading matches higher and returns a s
   expect(hits.at(-1)!.snippet).toContain("alpha");
   expect(find("alpha", "beta").length).toBe(3);
   expect(searchFacts({ terms: ["alpha"], limit: 1 })).toHaveLength(1);
+});
+
+test("search names the matched terms of a hit, and readFactFile returns the whole file or undefined", () => {
+  put("a.md", doc("d", "# Alpha beta\n\nalpha and beta together\n\n# Tail\n\nlast line"));
+  expect(find("alpha", "beta", "missing")[0]).toMatchObject({ matched: 2, matchedTerms: ["alpha", "beta"] });
+  expect(readFactFile(root(), "a.md")).toBe(readFileSync(join(root(), "a.md"), "utf8"));
+  expect(readFactFile(root(), "nope.md")).toBeUndefined();
 });
 
 test("catalogue lists each file with its description and flags the missing ones", () => {

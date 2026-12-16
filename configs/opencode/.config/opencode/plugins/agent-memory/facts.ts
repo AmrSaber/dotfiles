@@ -21,8 +21,9 @@ export interface FactHit {
   snippet: string;
   // Weighted count of matched terms: higher is better.
   score: number;
-  // How many distinct query terms the chunk matched.
+  // How many distinct query terms the chunk matched, and which.
   matched: number;
+  matchedTerms: string[];
   mtime: number;
 }
 
@@ -159,28 +160,28 @@ export function searchFacts(input: { terms: string[]; includeAll?: boolean; limi
   const hits: FactHit[] = [];
   for (const [path, file] of loadFiles(root)) {
     for (const chunk of file.chunks) {
-      const { score, matched } = scoreChunk(chunk, terms, includeAll);
+      const { score, matchedTerms } = scoreChunk(chunk, terms, includeAll);
       if (score <= 0) continue;
-      hits.push({ path, heading: chunk.heading, ord: chunk.ord, score, matched, mtime: file.mtime, snippet: makeSnippet(chunk.text, snippetTerms) });
+      hits.push({ path, heading: chunk.heading, ord: chunk.ord, score, matched: matchedTerms.length, matchedTerms, mtime: file.mtime, snippet: makeSnippet(chunk.text, snippetTerms) });
     }
   }
   return hits.sort((a, b) => b.score - a.score || a.path.localeCompare(b.path) || a.ord - b.ord).slice(0, limit);
 }
 
-function scoreChunk(chunk: SearchChunk, terms: Array<{ alternatives: string[] }>, includeAll: boolean): { score: number; matched: number } {
+function scoreChunk(chunk: SearchChunk, terms: Array<{ term: string; alternatives: string[] }>, includeAll: boolean): { score: number; matchedTerms: string[] } {
   let total = 0;
-  let matched = 0;
+  const matchedTerms: string[] = [];
   for (const group of terms) {
     const count = Math.max(...group.alternatives.map((alternative) => countOf(chunk.haystack, alternative)));
     const inMeta = group.alternatives.some((alternative) => chunk.meta.includes(alternative));
     if (!count && !inMeta) {
-      if (includeAll) return { score: 0, matched: 0 };
+      if (includeAll) return { score: 0, matchedTerms: [] };
       continue;
     }
-    matched++;
+    matchedTerms.push(group.term);
     total += (1 + Math.log(Math.max(1, count))) * (inMeta ? META_BOOST : 1);
   }
-  return { score: total, matched };
+  return { score: total, matchedTerms };
 }
 
 function countOf(haystack: string, needle: string): number {
@@ -217,6 +218,16 @@ function parseFile(path: string, content: string, stat: { mtimeMs: number; size:
     };
   });
   return { mtime: stat.mtimeMs, size: stat.size, description, chunks };
+}
+
+// The whole file as injected into a session: secrets redacted like the searched text, nothing cut.
+// Returns undefined when the file cannot be read.
+export function readFactFile(root: string, path: string): string | undefined {
+  try {
+    return redact(readFileSync(join(root, path), "utf8"));
+  } catch {
+    return undefined;
+  }
 }
 
 export function sha(text: string): string {
