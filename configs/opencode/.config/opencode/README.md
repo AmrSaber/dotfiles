@@ -20,8 +20,9 @@ agent-memory stores every user and assistant message in one SQLite database and 
 | --- | --- |
 | `plugins/agent-memory.ts` | Flat entry that OpenCode discovers. Calls `registerAgentMemory`. |
 | `plugins/agent-memory/index.ts` | Register capture, recall and tools; return one cleanup. |
-| `plugins/agent-memory/capture.ts` | Subscribe to turn-end events and the compaction hook; write spool snapshots; launch the worker. |
-| `plugins/agent-memory/worker.ts` | Detached process that drains the spool into the database. |
+| `plugins/agent-memory/capture.ts` | Subscribe to turn-end events and the compaction hook; build the snapshot; per-session lock and dirty marker; `captureNow` for the distiller. |
+| `plugins/agent-memory/store.ts` | Upsert a snapshot into `memory.db` in one transaction with a short lock wait and bounded retries. |
+| `plugins/agent-memory/legacy-spool.ts` | Transition code: store and remove the spool directory of earlier versions at plugin start. Delete in a later release. |
 | `plugins/agent-memory/db.ts` | Open the database, run migrations, upsert messages, reindex. |
 | `plugins/agent-memory/text.ts` | Redact secrets, expand identifiers, summarize tool input. |
 | `plugins/agent-memory/search.ts` | Search, context, get, list sessions, status. |
@@ -69,7 +70,7 @@ Facts are Markdown files and are searched directly, with no database index. Each
 The distiller keeps episodes and facts true. It is a small agent loop, not an OpenCode session, so nothing it does is captured or recalled and it cannot recurse. A plain TypeScript loop calls the fast model with a JSON action protocol and runs the actions itself.
 
 - **When it runs.** Per session, at the earlier of 5 agent turns (`session.execution.succeeded`) and 30 minutes without a turn end. `AGENT_MEMORY_DISTILL_TURNS` and `AGENT_MEMORY_DISTILL_IDLE_MIN` set the limits; the idle timers do not keep the process alive. The turn count is the larger of the in-memory count and the user messages after the watermark, so a restart loses nothing. A 60 s sweep applies the same rule to the stored messages (5 user messages after the watermark, or 2 or more undistilled messages and no message for 30 minutes), so it also catches up after restarts and retries sessions in backoff. `/memory distill` starts a run at once (see below).
-- **Input.** Messages after `distill_state.last_seq`, read from the database. Capture is asynchronous (spool plus a detached worker), so the distiller first calls `captureNow(sessionID)`, which spools and drains in-process, so the newest turn is in the database before it reads. Chunks hold at most about 12,000 characters, split on message boundaries, and each chunk gets its own run. Tool calls show names only, never outputs. The prompt also shows the catalogue of fact files, the top 5 existing fact snippets that match the chunk, and the messages right before the chunk (the last 3, each clipped to 1,200 characters, 3,000 in total) under `# Earlier messages (CONTEXT ONLY)`. `AGENT_MEMORY_DISTILL_CONTEXT=0` turns the context section off.
+- **Input.** Messages after `distill_state.last_seq`, read from the database. A turn-end event can reach the distiller before that turn is captured, so the distiller first calls `captureNow(sessionID)`. It waits for a capture in progress, then stores the session again, so the newest turn is in the database before it reads. Chunks hold at most about 12,000 characters, split on message boundaries, and each chunk gets its own run. Tool calls show names only, never outputs. The prompt also shows the catalogue of fact files, the top 5 existing fact snippets that match the chunk, and the messages right before the chunk (the last 3, each clipped to 1,200 characters, 3,000 in total) under `# Earlier messages (CONTEXT ONLY)`. `AGENT_MEMORY_DISTILL_CONTEXT=0` turns the context section off.
 - **The loop.** Each reply is one JSON object `{"actions":[...]}` (at most 6 actions; fences and prose around it are tolerated, one repair retry shows the parse error, a second failure aborts the run). The plugin runs the actions and adds the results to the next prompt. Limits: 8 steps, 4 fact changes, 2 removals, results clipped to 6,000 characters, prompt budget about 60,000 characters (oldest results are trimmed first), 60 s per model call, 3 minutes per run.
 - **Actions.** `search_facts`, `read_fact` (numbered paragraphs), `search_memory` (other sessions, read-only), `read_session` (more messages of this session, clipped, tool names only), `write_fact` (`append` or `create`), `replace_fact` and `remove_fact` (one paragraph), and `finish` (the episodes). Paths stay inside the facts directory.
 - **Paragraphs.** A paragraph is a block between blank lines. A heading is its own paragraph and cannot be edited. Each top-level list item is its own paragraph. Replace and remove accept only a paragraph that `read_fact` showed in full during this run (`not_read_in_this_run` otherwise). Under the facts-write lock the paragraph text must still match what was read (`stale_paragraph`), a heading is never touched, a file never loses its last paragraph (`would_empty_file`), and the front matter and every other byte stay as they were. Removals need a reason and the cited messages must share words with the paragraph (`source_unrelated_to_paragraph`).
@@ -98,15 +99,13 @@ Tables: `distill_state` (watermark, dirty flag, status, attempts, next try), `ep
 | --- | --- |
 | `~/.agent-memory/memory.db` | SQLite database (WAL mode). Back it up with `cli.ts backup`, which uses `VACUUM INTO`. |
 | `~/.agent-memory/ops.db` | SQLite database (WAL mode) with the two run logs only: `injection_log` and `distill_log`. Disposable and pruned by retention. The S3 backup (`backup-agents-memory`) snapshots `memory.db` only, so `ops.db` is excluded on purpose. |
-| `~/.agent-memory/spool/` | Snapshots waiting for the worker. Corrupt files move to `spool/bad/`. |
-| `~/.agent-memory/agent-memory.log` | Capture and worker failures. Plugins have no logger and console output is dropped, so check this file. It trims itself at 1 MB. |
-| `~/.agent-memory/worker.lock` | PID lock so only one worker drains at a time. |
+| `~/.agent-memory/agent-memory.log` | Capture failures. Plugins have no logger and console output is dropped, so check this file. It trims itself at 1 MB. |
+| `~/.agent-memory/locks/` | Per-session capture locks and dirty markers, and the other `flock` files. |
 
 | Environment variable | Behavior |
 | --- | --- |
 | `AGENT_MEMORY_CAPTURE` | `false`, `0`, or `no` disables capture. Search tools stay available. |
 | `AGENT_MEMORY_DIR` | Overrides `~/.agent-memory`. Tests and the CLI use it. |
-| `AGENT_MEMORY_BUN` | Path to `bun` for the detached worker if the service `PATH` lacks it. |
 | `AGENT_MEMORY_FACTS` | `off`, `0` or `no` stops the facts catalogue and instructions from being injected. On by default. |
 | `ORGANIC_FACTS_DIR` | Facts directory. Default `~/.agent-memory/facts`. |
 | `AGENT_MEMORY_RECALL` | `false`, `0`, or `no` turns automatic recall off for every session. Capture and tools stay on. |
@@ -123,10 +122,10 @@ Tables: `distill_state` (watermark, dirty flag, status, attempts, next try), `ep
 
 1. A turn ends, is interrupted, or fails (events `session.execution.succeeded`, `interrupted`, `failed`), or compaction starts.
 2. The plugin reads the session (`ctx.session.context`, `ctx.session.get`) and builds a snapshot of user and assistant messages. Each assistant message has its text and a list of tool calls (name and a short input summary of at most 120 characters). Tool output is never stored.
-3. The snapshot is written to `spool/<session>.<timestamp>.<random>.json` through a temporary file and a rename, so the worker never reads a partial file.
-4. The plugin starts `setsid -f bun worker.ts`. The worker survives OpenCode exiting.
-5. The worker takes the lock, upserts each snapshot in one transaction (`BEGIN IMMEDIATE`), and deletes the file after the commit. After releasing the lock it looks at the spool again, so a snapshot that arrived during a drain is never stranded. A file that fails stays in place and is retried at the next launch.
-6. At plugin start, leftover spool files trigger a worker launch.
+3. The plugin takes a non-blocking per-session `flock` (`locks/capture-<session>.lock`). Every plugin instance (one per location) receives the same event, so only one builds the snapshot. An instance that loses the lock writes a dirty marker (`locks/capture-<session>.dirty`) and tries once more. The winner checks the marker after it releases the lock and captures again if it is set, so an event that arrives while the winner is reading is never lost.
+4. The snapshot is upserted into `memory.db` in one transaction (`BEGIN IMMEDIATE`), in the plugin's own process. There is no queue file and no helper process.
+5. The write runs inside the shared OpenCode server, so it waits at most 250 ms for a locked database. On `SQLITE_BUSY` it retries twice, 500 ms apart, without blocking the event loop while it waits, then logs one error and gives up. Nothing is lost for good: every snapshot holds the whole session and the upsert is idempotent, so the next capture stores what the failed one missed.
+6. At plugin start, snapshot files that an earlier version left in `spool/` are stored once, then `spool/` and `worker.lock` are removed. A corrupt file is logged and removed.
 
 Message IDs are unique. `seq` is assigned once per session and never changes. A repeated capture updates text that grew (for example a partial assistant message) and adds new messages. Capture failures are logged and never reach the session.
 
@@ -142,7 +141,7 @@ Registered in the `memory` namespace with Code Mode enabled.
 | `memory_context` | Messages around a message ID. |
 | `memory_get` | One full message, paged by `offset` and `length`. |
 | `memory_sessions` | List sessions by title, directory, or date. |
-| `memory_status` | Counts, database size, last capture, spool backlog, last error, recall health, distiller backlog, failed sessions, facts written in 7 days. |
+| `memory_status` | Counts, database size, last capture, last error, recall health, distiller backlog, failed sessions, facts written in 7 days. |
 
 Results are text, capped at about 12,000 characters, and start with a notice that the content is untrusted data.
 
@@ -224,4 +223,4 @@ Run focused tests from this directory:
 sh tests/run.sh
 ```
 
-The runner starts Bun with a scratch home directory before imports. Capture tests also mock the home resolver and shell, so test pruning and launchers cannot operate on your real transcript cache or palace.
+The runner starts Bun with a scratch home directory before imports. Every test also gets its own `AGENT_MEMORY_DIR`, so tests cannot touch your real memory directory.
