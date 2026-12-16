@@ -2,6 +2,7 @@
 // Usage: bun plugins/agent-memory/cli.ts <command> [options]. Run without arguments for help.
 import { parseArgs } from "node:util";
 import { mkdirSync, existsSync, unlinkSync } from "node:fs";
+import { readFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { backfillFromOpencode, backfillFromPalace, defaultOpencodeDb, defaultPalaceDb } from "./backfill";
 import { openDb, reindex, schemaVersion, SCHEMA_VERSION } from "./db";
@@ -267,7 +268,6 @@ function runBackfill(path: string, values: { "from-opencode"?: boolean; "from-pa
   // OpenCode first: its rows carry tool lists, which palace rows lack.
   if (values["from-opencode"]) report("opencode", () => backfillFromOpencode(db, values.source ?? defaultOpencodeDb(), progress));
   if (values["from-palace"]) report("palace", () => backfillFromPalace(db, values.source ?? defaultPalaceDb(), progress));
-  db.run("PRAGMA wal_checkpoint(TRUNCATE)");
   db.close();
 }
 
@@ -279,6 +279,7 @@ function doctor(path: string, json: boolean) {
     const db = readDb(path);
     const integrity = (db.query("PRAGMA integrity_check").all() as Array<{ integrity_check: string }>).map((r) => r.integrity_check).join(", ");
     checks.push({ name: "integrity_check", ok: integrity === "ok", detail: integrity });
+    checks.push(journalCheck(path));
     const version = schemaVersion(db);
     checks.push({ name: "schema version", ok: version === SCHEMA_VERSION, detail: `${version} (expected ${SCHEMA_VERSION})` });
     try {
@@ -316,6 +317,15 @@ function doctor(path: string, json: boolean) {
   if (json) console.log(JSON.stringify(checks, null, 2));
   else for (const check of checks) console.log(`${check.ok ? "ok  " : "FAIL"} ${check.name}: ${check.detail}`);
   if (checks.some((check) => !check.ok && check.name !== "last logged error")) process.exitCode = 1;
+}
+
+// The file header tells the stored mode: bytes 18 and 19 are 2 for WAL and 1 for a rollback journal.
+function journalCheck(path: string) {
+  const name = "journal mode";
+  const header = new Uint8Array(readFileSync(path).subarray(0, 20));
+  const leftovers = ["-wal", "-shm"].filter((suffix) => existsSync(path + suffix));
+  if (header[18] === 2) return { name, ok: false, detail: "WAL: another connection kept memory.db from switching to TRUNCATE; it switches on the next open without other connections" };
+  return { name, ok: leftovers.length === 0, detail: leftovers.length ? `rollback journal, but ${leftovers.join(" and ")} remain beside memory.db` : "TRUNCATE (rollback journal), no -wal or -shm files" };
 }
 
 function opsCheck(ops: ReturnType<typeof opsReader>, path: string) {

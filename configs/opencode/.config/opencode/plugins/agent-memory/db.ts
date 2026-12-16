@@ -1,6 +1,7 @@
 import { Database } from "bun:sqlite";
 import { existsSync, mkdirSync } from "node:fs";
 import { dirname } from "node:path";
+import { logLine } from "./log";
 import { dbPath } from "./paths";
 import { expandIdentifiers, redact, type ToolRef } from "./text";
 
@@ -33,26 +34,37 @@ export function openDb(path = dbPath(), options: { readonly?: boolean; busyTimeo
   }
   mkdirSync(dirname(path), { recursive: true });
   const db = new Database(path, { create: true });
+  useTruncateJournal(db);
   db.run(`PRAGMA busy_timeout = ${busyTimeoutMs}`);
-  enableWal(db);
-  db.run("PRAGMA synchronous = NORMAL");
   db.run("PRAGMA foreign_keys = ON");
   migrate(db);
   return db;
 }
 
-// Two processes opening a database whose WAL was just removed race in WAL recovery, and SQLite then answers BUSY at once
-// instead of waiting for busy_timeout.
-function enableWal(db: Database) {
-  for (let attempt = 0; ; attempt++) {
+// memory.db uses a rollback journal that is truncated, not deleted, after each commit: one file, no -wal and -shm
+// files to back up or lose. Only WAL is stored in the file, so every connection sets the mode itself. Leaving WAL
+// needs exclusive access, so a database that is still in WAL waits briefly for other connections to close. When it
+// cannot switch, the process keeps WAL and reports it once; the next restart switches.
+const SWITCH_ATTEMPTS = 10;
+const SWITCH_WAIT_MS = 50;
+let switchFailureLogged = false;
+
+function useTruncateJournal(db: Database) {
+  db.run(`PRAGMA busy_timeout = ${SWITCH_WAIT_MS}`);
+  const attempts = switchFailureLogged ? 1 : SWITCH_ATTEMPTS;
+  for (let attempt = 1; ; attempt++) {
     try {
-      db.run("PRAGMA journal_mode = WAL");
-      return;
+      const row = db.query("PRAGMA journal_mode = TRUNCATE").get() as { journal_mode: string };
+      if (row.journal_mode === "truncate") return;
     } catch (error) {
-      if (attempt >= 40 || !/SQLITE_BUSY|locked/i.test(String(error))) throw error;
-      Bun.sleepSync(25);
+      if (!/SQLITE_BUSY|locked/i.test(String(error))) throw error;
     }
+    if (attempt >= attempts) break;
+    Bun.sleepSync(SWITCH_WAIT_MS);
   }
+  if (switchFailureLogged) return;
+  switchFailureLogged = true;
+  logLine("WARN", "memory.db stays in WAL mode: another connection holds it, so it cannot switch to TRUNCATE until that closes");
 }
 
 export function dbExists(path = dbPath()): boolean {
