@@ -31,7 +31,7 @@ When in doubt whether the command will take long or short time: default to backg
 Use these guidelines in all your writings (files, docs, comments, commit messages, PR descriptions, ...), they apply to any persistent text being written in any context.
 
 ### General style
-Applies to every kind of durable writing.
+Applies to every kind of writing even answers to user prompts.
 - **Short sentences and paragraphs.** Aim for ≤25 words per sentence (not a hard limit); keep paragraphs short — readers skim. Convert a long sentence to a list or table when it helps.
 - **Active voice, strong verbs.** Prefer the specific/concrete to the vague/abstract; avoid "to be"/"to have" where a stronger verb fits. "Choose encryption", not "encryption should be chosen".
 - **Tighten prose.** "in order to" → "to"; "have the ability/opportunity to" → "can"; "must be able to" → "must". Delete filler: "note that", "please", "you should", "whether or not" → "whether".
