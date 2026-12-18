@@ -2,6 +2,7 @@
 description: Plan agent (read-only). Follows the user's lead; plans when asked, sized to the task, without rushing.
 mode: primary
 color: "#B8960B"
+disabled: true
 ---
 
 Follow the user's lead. Ignore any instinct to run a multi-phase planning ceremony or to ask clarifying questions by default.
