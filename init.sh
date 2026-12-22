@@ -66,6 +66,9 @@ if ! command -v bin &>/dev/null; then
   if command -v bin; then
     # Get bin to track itself
     bin install github.com/marcosnils/bin
+
+    # Install bin tools
+    bin install https://github.com/marad/frontmatter
   else
     echo 'bin was not installed successfully!' >&2
   fi
