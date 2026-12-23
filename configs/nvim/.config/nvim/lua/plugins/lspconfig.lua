@@ -8,6 +8,9 @@ return {
     opts.servers["*"] = opts.servers["*"] or {}
     opts.servers["*"].capabilities = capabilities
 
+    -- Markdown formatter (full file and range); see plugins/conform.lua
+    opts.servers.rumdl = {}
+
     -- don't refresh diagnostics while typing
     opts.diagnostics = { update_in_insert = false }
 

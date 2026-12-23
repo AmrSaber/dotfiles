@@ -15,6 +15,10 @@ return {
       },
       formatters_by_ft = {
         jsonc = { "prettier_jsonc" },
+        -- Prettier ignores ranges in markdown; drop it so formatting falls
+        -- back to the rumdl LSP, which formats ranges. vim.NIL clears the
+        -- entry, because lazy.nvim's merge would keep the extra's list.
+        markdown = vim.NIL,
       },
     },
   },

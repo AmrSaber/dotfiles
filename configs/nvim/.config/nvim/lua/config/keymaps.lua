@@ -69,6 +69,19 @@ keymap.set("n", "<leader>yp", function()
   print("Copied: " .. filepath)
 end, { desc = "Yank buffer path" })
 
+-- Toggle diagnostics for the current buffer only; replaces LazyVim's global
+-- toggle, which reports "off" whenever any buffer has them off.
+-- Markdown buffers start with them off, see config/autocmds.lua.
+Snacks.toggle({
+  name = "Diagnostics",
+  get = function()
+    return vim.diagnostic.is_enabled({ bufnr = 0 })
+  end,
+  set = function(state)
+    vim.diagnostic.enable(state, { bufnr = 0 })
+  end,
+}):map("<leader>ud")
+
 -- Markdown: toggle checklist item
 keymap.set("n", "<C-Space>", function()
   local line = vim.api.nvim_get_current_line()
