@@ -1,0 +1,12 @@
+[Unit]
+Description=OpenCode background service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+# An interactive login shell, so the agent's tools get the PATH and variables from .zshrc
+ExecStart=/usr/bin/zsh -lic 'opencode service start'
+ExecStop=/usr/bin/zsh -lic 'opencode service stop'
+
+[Install]
+WantedBy=default.target
