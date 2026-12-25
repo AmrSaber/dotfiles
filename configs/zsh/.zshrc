@@ -48,6 +48,9 @@ alias vz="nvim ~/.zshrc ~/.zsh_local ~/.config/starship.toml && omz reload" # Ed
 # === Functions ===
 # Start zellij session if not already inside one
 zd() {
+  # Zellij needs a terminal, and services load this file without one
+  [[ -t 0 ]] || return
+
   # Set quiet variable if '-q' flag is sent
   [[ " $* " == *" -q "* ]] && local quiet=1
 
