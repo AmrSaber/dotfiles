@@ -36,8 +36,7 @@ stow +apps="*":
   command -v coloured &>/dev/null || coloured(){ shift; echo "$@" }
 
   for app in {{apps}}; do
-    # These apps write their own files next to ours, which must stay out of the repo
-    if [[ "$app" == "opencode" || "$app" == "systemd" ]]; then
+    if [[ "$app" == "opencode" ]]; then
       stow -t "$HOME" --no-folding -R "$app"
     else
       stow -t "$HOME" -R "$app"
