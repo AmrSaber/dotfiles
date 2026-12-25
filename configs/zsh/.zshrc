@@ -118,11 +118,14 @@ Steps:
     prompt+="\n\n User context for guidance: $context"
   fi
 
+  # Naming the session upfront lets us delete it afterwards
+  local session_id="ses_autocommit_$(date +%s)_$RANDOM"
+
   local agent_output
   if [[ -n "$OC_FAST_MODEL" ]]; then
-    agent_output="$(opencode run "$prompt" -m "$OC_FAST_MODEL" 2>&1)"
+    agent_output="$(opencode run "$prompt" -s "$session_id" -m "$OC_FAST_MODEL" 2>&1)"
   else
-    agent_output="$(opencode run "$prompt" 2>&1)"
+    agent_output="$(opencode run "$prompt" -s "$session_id" 2>&1)"
   fi
 
   local commit_message
@@ -133,6 +136,9 @@ Steps:
     printf "\nagent output:\n%s\n" "$agent_output" >&2
     return 1
   fi
+
+  # Failed runs keep their session for debugging
+  opencode session delete "$session_id" >/dev/null
 
   printf "%s\n\n" "$commit_message"
 
