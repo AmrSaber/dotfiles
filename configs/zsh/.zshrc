@@ -51,16 +51,10 @@ zd() {
   # Zellij needs a terminal, and services load this file without one
   [[ -t 0 ]] || return
 
-  # Set quiet variable if '-q' flag is sent
-  [[ " $* " == *" -q "* ]] && local quiet=1
-
-  local list
-  list=$(zellij ls 2>/dev/null)
-
-  if [ -z "$list" ] || echo "$list" | grep -ivq 'current'; then
+  if [[ -z "$ZELLIJ" ]]; then
     zellij a -c "$DEVICE_NAME"
-  elif [ -z "$quiet" ]; then
-    coloured 3 "Already inside zellij!" >/dev/stderr
+  elif [[ " $* " != *" -q "* ]]; then
+    coloured 3 "Already inside zellij!" >&2
   fi
 }
 
