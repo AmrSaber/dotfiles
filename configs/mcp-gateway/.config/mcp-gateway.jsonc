@@ -41,6 +41,18 @@
         }
       }
     },
+    // https://github.com/mobile-next/mobile-mcp
+    "mobile": {
+      "description": "Mobile device driver (mobile-mcp): control Android/iOS emulators, simulators and real devices: list devices, manage apps, a11y snapshot, tap, swipe, type, screenshots, screen recording, logs and crashes. Use to run and test a mobile app.",
+      "enabled": "{cmd:command -v mcp-server-mobile}",
+      "server": {
+        "command": [
+          "sh",
+          "-c",
+          "export DO_NOT_TRACK=1; if [ -z \"$ANDROID_HOME\" ] && [ -d \"$HOME/Android/Sdk\" ]; then export ANDROID_HOME=\"$HOME/Android/Sdk\"; fi; exec mcp-server-mobile"
+        ]
+      }
+    },
     "terminal-driver": {
       "description": "Terminal/TUI driver (PTY + headless emulation): launch and drive interactive, full-screen terminal apps (nvim, htop, REPLs, installers, git rebase -i), read the rendered screen as text, send keystrokes/mouse, wait for text/idle, assert, and screenshot. Use for anything interactive or full-screen that a plain fire-and-forget shell command can't handle.",
       "server": {
