@@ -41,7 +41,7 @@
         }
       }
     },
-    // https://github.com/mobile-next/mobile-mcp
+    // https://github.com/mobile-next/mobile-mcp; install with `npm i -g @mobilenext/mobile-mcp`
     "mobile": {
       "description": "Mobile device driver (mobile-mcp): control Android/iOS emulators, simulators and real devices: list devices, manage apps, a11y snapshot, tap, swipe, type, screenshots, screen recording, logs and crashes. Use to run and test a mobile app.",
       "enabled": "{cmd:command -v mcp-server-mobile}",
