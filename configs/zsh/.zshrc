@@ -2,9 +2,10 @@
 # Enable path (the array) dedup
 typeset -U path
 
-path=($path "$HOME"/go/bin)                 # Go bin
-path=($path "$HOME"/.cargo/bin)             # Cargo bin
-path=($path "$HOME"/.local/bin "$HOME"/bin) # Local bin
+path+=("$HOME"/go/bin)                 # Go bin
+path+=("$HOME"/.cargo/bin)             # Cargo bin
+path+=("$HOME"/.bun/bin)               # Bun bin
+path+=("$HOME"/.local/bin "$HOME"/bin) # Local bin
 
 # === Exports ===
 DEVICE_NAME="$(hostname)"
