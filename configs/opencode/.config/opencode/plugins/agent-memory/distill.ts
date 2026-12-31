@@ -27,7 +27,7 @@ const SNIPPETS = 5;
 
 export interface DistillDeps {
   generate: (prompt: string, signal: AbortSignal) => Promise<string>;
-  // Makes this session's latest state land in the database before reading it. Absent for the CLI and the startup sweep.
+  // Makes this session's latest state land in the database before reading it. Absent for the CLI.
   capture?: (sessionID: string) => Promise<void>;
   now?: () => number;
   chunkChars?: number;
@@ -150,14 +150,19 @@ async function runIteration(db: Database, deps: DistillDeps, sessionID: string, 
     } catch (error) {
       if (error instanceof Raced) { total.status = "done"; return false; }
       const message = error instanceof Error ? error.message : String(error);
+      total.status = "failed";
+      total.reason = message;
+      // A plugin unload is no failure: this chunk's watermark has not moved, so the sweep redoes it after the restart.
+      if (deps.signal?.aborted) {
+        logLine("INFO", `distill of ${sessionID} stopped: ${message}`);
+        return false;
+      }
       logLine("ERROR", `distill of ${sessionID} failed: ${message}`);
       if (!options.dryRun) {
         const after = recordFailure(db, sessionID, message, now());
         if (after.status === "failed") stageDistillWarning(sessionID, message);
         insertLog({ ...logBase(sessionID, chunk, started, now()), error: message });
       }
-      total.status = "failed";
-      total.reason = message;
       return false;
     }
     watermark = chunk.toSeq;

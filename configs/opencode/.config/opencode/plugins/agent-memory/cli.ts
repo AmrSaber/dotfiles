@@ -123,8 +123,8 @@ async function main() {
       const rows = recentRuns(db, num(values.limit) ?? 20);
       const stats = latencyStats(db);
       out({ stats, rows }, () => [
-        `latency over ${stats.runs} landed LLM runs: avg ${stats.avgMs} ms, p95 ${stats.p95Ms} ms, <1s ${stats.under1s}, 1-2s ${stats.between1and2s}, >2s ${stats.over2s}, landed before turn end ${stats.landedBeforeTurnEndPct ?? "-"}%`,
-        ...rows.map((r) => `#${r.id} ${isoMinute(r.startedAt)} ${r.trigger.padEnd(8)} total=${r.totalMs ?? "-"}ms haiku=${r.haikuMs ?? "-"} search=${r.searchMs ?? "-"} ` +
+        `latency over ${stats.runs} landed LLM runs: avg ${stats.avgMs} ms, p95 ${stats.p95Ms} ms, landed before turn end ${stats.landedBeforeTurnEndPct ?? "-"}%`,
+        ...rows.map((r) => `#${r.id} ${isoMinute(r.startedAt)} total=${r.totalMs ?? "-"}ms haiku=${r.haikuMs ?? "-"} search=${r.searchMs ?? "-"} ` +
           `injected=${r.hitIds?.length ?? 0} ` +
           `${r.skippedReason ? `skipped=${r.skippedReason} ` : ""}${r.error ? `error=${r.error.slice(0, 80)}` : ""}`.trimEnd()),
       ].join("\n"));

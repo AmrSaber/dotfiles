@@ -71,12 +71,13 @@ export function queryLogs(db: Database, filter: LogFilter = {}): LogRow[] {
   return rows.map((row) => ({ id: row.id, ts: row.ts, kind: row.kind, level: row.level, sessionId: row.session_id, ref: row.ref, durationMs: row.duration_ms, text: row.text, data: row.data ? JSON.parse(row.data) : null }));
 }
 
-// The latest error line: from the logs table, or from db-errors.log when that is newer.
+// The latest error line of the last 7 days: from the logs table, or from db-errors.log when that is newer.
 export function lastError(): string | undefined {
+  const since = Date.now() - 7 * DAY_MS;
   let logged: { line: string; at: number } | undefined;
   const ops = opsReader();
   try {
-    const row = ops && queryLogs(ops, { level: "error", limit: 1 })[0];
+    const row = ops && queryLogs(ops, { level: "error", since, limit: 1 })[0];
     if (row) logged = { line: `[${new Date(row.ts).toISOString()}] ${row.text}`, at: row.ts };
   } catch {
     // An unreadable table is reported by the ops db check.
@@ -84,7 +85,7 @@ export function lastError(): string | undefined {
     ops?.close();
   }
   const fallback = lastDbError();
-  return fallback && (!logged || fallback.at > logged.at) ? fallback.line : logged?.line;
+  return fallback && fallback.at >= since && (!logged || fallback.at > logged.at) ? fallback.line : logged?.line;
 }
 
 function describe(entry: LogEntry): string {

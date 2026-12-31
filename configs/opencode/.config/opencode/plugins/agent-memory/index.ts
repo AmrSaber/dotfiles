@@ -32,7 +32,7 @@ export async function registerAgentMemory(ctx: Plugin.Context): Promise<() => Pr
   };
 }
 
-// On by default; AGENT_MEMORY_FACTS=off|0|no turns it off. This replaces the organic-facts plugin.
+// On by default; AGENT_MEMORY_FACTS=off|0|no|false turns it off.
 export function injectFacts(system: Array<{ type: "text"; text: string }>) {
   if (isOff("AGENT_MEMORY_FACTS")) return;
   try {

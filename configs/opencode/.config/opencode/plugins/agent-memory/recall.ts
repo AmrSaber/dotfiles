@@ -57,7 +57,6 @@ interface Job {
 interface SessionState {
   job?: Job;
   turnEnds: number;
-  recent?: HistoryMessage[];
   legacyEntryCleared: boolean;
   // A compaction started and the ledger has not been rebuilt from the history yet.
   compacted: boolean;
@@ -108,7 +107,7 @@ export async function registerRecall(ctx: Plugin.Context, options: RecallOptions
   const commands = await ctx.command.transform((editor) => {
     editor.add({
       name: "memory",
-      description: "Turn automatic memory recall on or off for this session, or distill it now: /memory [on|off|status|distill]",
+      description: "Turn automatic memory recall and distillation on or off for this session, or distill it now: /memory [on|off|status|distill]",
       execute: async ({ sessionID, prompt }) => memoryCommand(sessionID, prompt?.text ?? ""),
     });
   });
@@ -169,7 +168,7 @@ export async function registerRecall(ctx: Plugin.Context, options: RecallOptions
         : { error: describe(error), failure: describe(error) };
     }
     const record: RunRecord = {
-      sessionId: sessionID, messageId: job.messageId || null, trigger: "prompt", startedAt: job.startedAt,
+      sessionId: sessionID, messageId: job.messageId || null, startedAt: job.startedAt,
       landedAt: null, haikuMs: null, searchMs: null, totalMs: now() - job.startedAt, skippedReason: null,
       query: undefined, hitIds: null, injectedChars: 0,
       landedBeforeTurnEnd: null, error: null, ...outcome,
@@ -190,11 +189,10 @@ export async function registerRecall(ctx: Plugin.Context, options: RecallOptions
     const reason = gateReason(job.text);
     if (reason) return { skippedReason: reason };
 
-    const recent = await historyFor(sessionID, state, job);
-    const message = stripSlackPrefix(job.text);
-
     void clearLegacyEntry(sessionID, state);
     await rebuildLedger(sessionID, state);
+    const recent = await historyFor(sessionID, job);
+    const message = stripSlackPrefix(job.text);
     const ledger = ledgerFor(sessionID);
     const haikuStart = now();
     const signal = AbortSignal.any([job.controller.signal, AbortSignal.timeout(timeoutMs)]);
@@ -302,9 +300,9 @@ export async function registerRecall(ctx: Plugin.Context, options: RecallOptions
     stateFor(sessionID).compacted = true;
   }
 
-  // A compaction keeps the tail of the history. A ledger entry stays only while a recall message that holds its item
-  // is still there; a summarised message no longer parses, so its items count as gone and may come back. When the
-  // history cannot be read, the whole ledger goes.
+  // A compaction summarises the history and might keep no earlier messages. A ledger entry stays only while a recall
+  // message that holds its item is still there; a summarised message no longer parses, so its items count as gone and may come back.
+  // When the history cannot be read, the whole ledger goes.
   async function rebuildLedger(sessionID: string, state: SessionState) {
     if (!state.compacted) return;
     state.compacted = false;
@@ -335,16 +333,9 @@ export async function registerRecall(ctx: Plugin.Context, options: RecallOptions
     }
   }
 
-  // The recent conversation for the prompt: cached after the first fetch, so later prompts cost no API call.
-  async function historyFor(sessionID: string, state: SessionState, job: Job) {
-    if (state.recent) {
-      const recent = state.recent.slice(-3);
-      state.recent = [...state.recent, { role: "user", text: job.text }].slice(-6);
-      return recent;
-    }
-    const messages = await fetchMessages(sessionID, job.messageId);
-    state.recent = [...messages.slice(-5), { role: "user", text: job.text }];
-    return messages.slice(-3);
+  // The recent conversation for the prompt, read on every run so it holds the agent's replies since the last prompt.
+  async function historyFor(sessionID: string, job: Job) {
+    return (await fetchMessages(sessionID, job.messageId)).slice(-3);
   }
 
   async function fetchMessages(sessionID: string, excludeId: string) {
@@ -391,7 +382,7 @@ export async function registerRecall(ctx: Plugin.Context, options: RecallOptions
     const enabled = word === "on" ? true : word === "off" ? false : word === "status" ? !optedOut(state) : optedOut(state);
     if (word !== "status") await setFlag(sessionID, state, enabled);
     const globalOff = recallEnabled() ? "" : " Recall is also disabled globally by AGENT_MEMORY_RECALL.";
-    const text = `Memory recall is ${enabled ? "on" : "off"} for this session.${globalOff} Raw capture and the memory_* tools are unchanged.`;
+    const text = `Memory recall is ${enabled ? "on" : "off"} for this session, and so is distillation.${globalOff} Raw capture and the memory_* tools are unchanged.`;
     try {
       await ctx.session.synthetic({ sessionID, text, resume: false });
     } catch (error) {

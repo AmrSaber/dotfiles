@@ -5,11 +5,11 @@ import { openDb } from "../plugins/agent-memory/db";
 import { distillSession } from "../plugins/agent-memory/distill";
 import { describeResult } from "../plugins/agent-memory/distill-command";
 import { parseActions, serializeTrace, PROMPT_BUDGET_CHARS } from "../plugins/agent-memory/distill-agent";
-import { dueSessions, pendingTurns } from "../plugins/agent-memory/distill-state";
+import { dueSessions, pendingTurns, takeDistillWarning } from "../plugins/agent-memory/distill-state";
 import { registerDistill } from "../plugins/agent-memory/distill-triggers";
 import { writeFlag } from "../plugins/agent-memory/flags";
 import { registerRecall } from "../plugins/agent-memory/recall";
-import { auditEntries, root, useCleanups, useScratchDir } from "./agent-memory-helpers";
+import { auditEntries, diagLines, root, useCleanups, useScratchDir } from "./agent-memory-helpers";
 import {
   actions, append, episode, episodeCount, eventsContext, fact, fakeDeps, finish, logRows, mid, seed, seedTexts, setWatermark, state, today, waitFor,
   type FakeEvents,
@@ -91,6 +91,30 @@ test("the agent searches and reads, then writes and finishes; steps, calls and a
   expect(trace.map((step: any) => step.a.map((a: any) => a.t))).toEqual([["search_facts", "read_fact"], ["write_fact", "finish"]]);
   expect(trace[1].a[0]).toMatchObject({ o: "applied", p: GATEWAY, m: [mid("sa", 1)] });
   expect(audit()[0]).toMatchObject({ actor: "distiller", kind: "knowledge", mode: "append", sessionId: "sa" });
+});
+
+test("an append whose heading carries the read_fact label lands under the existing heading; other text with 'not editable' stays", async () => {
+  const file = putFact();
+  seed("sa", 4);
+  const under = (n: number, heading: string, text: string) => ({ type: "write_fact", path: GATEWAY, mode: "append", kind: "knowledge", text, sources: [mid("sa", n)], heading });
+  const deps = fakeDeps([
+    actions(read()),
+    actions(
+      under(1, "# Gateway injection (heading, not editable)", "Alpha finding about ports."),
+      under(2, "Gateway injection (heading, not editable)", "Bravo finding about clones."),
+      under(3, "Gateway injection (source line of the paragraphs below, not editable)", "Charlie finding about remotes."),
+      under(4, "Why the lock file is not editable", "Delta finding about locks."),
+      finish(),
+    ),
+  ]);
+  const result = await distillSession(deps, "sa");
+  expect(result).toMatchObject({ status: "done", factsWritten: 4 });
+  const text = readFileSync(file, "utf8");
+  expect(text).not.toContain("(heading, not editable)");
+  expect(text).not.toContain("(source line");
+  expect(text.match(/^#+ .*Gateway injection/gm)).toEqual(["# Gateway injection"]);
+  expect(text.indexOf("Charlie finding")).toBeLessThan(text.indexOf("## Why the lock file is not editable"));
+  expect(text.indexOf("Delta finding")).toBeGreaterThan(text.indexOf("## Why the lock file is not editable"));
 });
 
 test("a stale paragraph is replaced after it was read, with the new text sourced and the old text in the audit log", async () => {
@@ -369,6 +393,38 @@ test("the step cap ends the run without episodes or watermark, and the retry fin
   expect(readFileSync(join(root(), "Tools/gerrit.md"), "utf8").split("The Gerrit SSH port is 29418.")).toHaveLength(2);
 });
 
+test("a retry on a later day that lists the same sources in another order is already recorded", async () => {
+  seed("sa", 4);
+  const sources = [mid("sa", 1), mid("sa", 3)];
+  const failed = await distillSession(fakeDeps([actions(fact("sa", { sources })), new Error("bedrock down")]), "sa");
+  expect(failed.status).toBe("failed");
+  const file = join(root(), "Tools/gerrit.md");
+  // The first run happened yesterday: its source block carries yesterday's date.
+  const yesterday = new Date(Date.now() - 86_400_000).toISOString().slice(0, 10);
+  writeFileSync(file, readFileSync(file, "utf8").replaceAll(today(), yesterday));
+
+  const again = await distillSession(fakeDeps([actions(fact("sa", { sources: [...sources].reverse() }), finish([episode("Done")]))]), "sa", { force: true });
+  expect(again.chunks[0].facts[0]).toMatchObject({ verdict: "noop", reason: "already_recorded" });
+  expect(readFileSync(file, "utf8").split("The Gerrit SSH port is 29418.")).toHaveLength(2);
+});
+
+test("two different facts in one file citing the same message are both written, and a retry of one is still skipped", async () => {
+  putFact();
+  seed("sa", 4);
+  const add = (text: string) => ({ type: "write_fact", path: GATEWAY, mode: "append", kind: "knowledge", text, sources: [mid("sa", 1)], heading: "Gateway injection" });
+  const first = add("The Gerrit SSH port is 29418 and the VPN gateway sets it.");
+  const second = add("Cloning over the HTTP remote works when the devbox firewall blocks SSH.");
+  // The run fails after both writes, so the forced retry covers the same messages.
+  expect((await distillSession(fakeDeps([actions(first, second), new Error("bedrock down")]), "sa")).status).toBe("failed");
+  expect(audit().map((entry) => entry.mode)).toEqual(["append", "append"]);
+
+  const again = await distillSession(fakeDeps([actions(first, finish([episode("Done")]))]), "sa", { force: true });
+  expect(again.chunks[0].facts[0]).toMatchObject({ verdict: "noop", reason: "already_recorded" });
+  const text = readFileSync(join(root(), GATEWAY), "utf8");
+  expect(text.split("The Gerrit SSH port is 29418 and the VPN gateway sets it.")).toHaveLength(2);
+  expect(text.split("Cloning over the HTTP remote works")).toHaveLength(2);
+});
+
 test("a run that exceeds the whole-run timeout is aborted and moves nothing", async () => {
   seed("sa", 4);
   const deps = fakeDeps([""], {
@@ -520,6 +576,37 @@ test("after a restart the stored user messages count as turns, so one more turn 
   db.close();
   events.emit("sa");
   await waitFor(() => calls.length === 1);
+});
+
+test("a run cut short by unloading the plugin records no failure, and the messages are distilled later", async () => {
+  seed("sa", 4);
+  const events = eventsContext();
+  let calls = 0;
+  const { handle } = await start(events, {
+    turns: 2,
+    generate: (_prompt: string, signal: AbortSignal) => {
+      calls++;
+      return new Promise<string>((_, reject) => {
+        if (signal.aborted) reject(new Error("aborted"));
+        signal.addEventListener("abort", () => reject(new Error("aborted")), { once: true });
+      });
+    },
+  });
+  events.emit("sa");
+  events.emit("sa");
+  await waitFor(() => calls === 1);
+  await handle.dispose();
+  await handle.idle();
+
+  expect(logRows().filter((row) => row.error)).toEqual([]);
+  // The fake context has no session API, so the capture before the read always fails; that is not the run's failure.
+  expect(diagLines().filter((line) => line.startsWith("ERROR") && !line.includes("capture of sa failed"))).toEqual([]);
+  expect(state("sa")?.attempts ?? 0).toBe(0);
+  expect(state("sa")?.lastSeq ?? 0).toBe(0);
+  expect(takeDistillWarning()).toBeUndefined();
+  const later = await distillSession(fakeDeps([actions(finish([episode("Later")]))]), "sa");
+  expect(later).toMatchObject({ status: "done", episodes: 1 });
+  expect(calls).toBe(1);
 });
 
 test("a turn limit reached during a run starts exactly one follow-up run", async () => {

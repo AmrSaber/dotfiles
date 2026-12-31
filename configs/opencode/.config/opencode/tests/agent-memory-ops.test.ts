@@ -22,7 +22,7 @@ const plan = (db: Database, sql: string, ...params: unknown[]) => (db.query(`EXP
 const dbErrors = () => (existsSync(dbErrorsPath()) ? readFileSync(dbErrorsPath(), "utf8") : "");
 
 const run = (over: Partial<RunRecord> = {}): RunRecord => ({
-  sessionId: "s", messageId: null, trigger: "prompt", startedAt: Date.now(), landedAt: Date.now(), haikuMs: 1, searchMs: 1, totalMs: 2,
+  sessionId: "s", messageId: null, startedAt: Date.now(), landedAt: Date.now(), haikuMs: 1, searchMs: 1, totalMs: 2,
   skippedReason: null, query: undefined, hitIds: null, injectedChars: 0, landedBeforeTurnEnd: null, error: null, ...over,
 });
 
@@ -245,8 +245,33 @@ test("doctor, injections, logs and ops status/prune work against ops.db", () => 
   expect(JSON.parse(cli("ops", "status", "--json").out).kinds.diag.rows).toBe(1);
   expect(cli("ops", "bogus").code).toBe(1);
 
-  writeFileSync(dbErrorsPath(), "[2026-12-01T00:00:00.000Z] ops db open failed: x\n");
+  writeFileSync(dbErrorsPath(), `[${new Date().toISOString()}] ops db open failed: x\n`);
   expect(cli("doctor").out).toMatch(/FAIL db-errors.log: .*ops db open failed/);
+});
+
+test("an error older than 7 days no longer shows as the last error, in doctor or memory_status; a newer db-errors.log line wins", async () => {
+  openDb().close();
+  const added: any[] = [];
+  await registerTools({ tool: { transform: async (cb: any) => { cb({ namespace: () => {}, add: (t: any) => added.push(t) }); return { dispose: async () => {} }; } } } as any);
+  const status = async () => (await added.find((t) => t.name === "memory_status").execute({}, {})).content as string;
+  const iso = (ago: number) => new Date(Date.now() - ago).toISOString();
+
+  appendLog({ kind: "diag", level: "error", text: "stale failure zeta", ts: Date.now() - 8 * DAY });
+  writeFileSync(dbErrorsPath(), `[${iso(9 * DAY)}] stale lost line omega\n`);
+  closeOps();
+  const lastErrorLine = (out: string) => out.split("\n").find((line) => line.includes("last logged error")) ?? "";
+  for (const out of [await status(), lastErrorLine(cli("doctor").out)]) {
+    expect(out).not.toContain("stale failure zeta");
+    expect(out).not.toContain("stale lost line omega");
+  }
+
+  appendLog({ kind: "diag", level: "error", text: "fresh failure kappa", ts: Date.now() - DAY });
+  closeOps();
+  expect(cli("doctor").out).toContain("fresh failure kappa");
+  expect(await status()).toContain("fresh failure kappa");
+
+  writeFileSync(dbErrorsPath(), `[${iso(60_000)}] fresh lost line sigma\n`);
+  expect(await status()).toContain("fresh lost line sigma");
 });
 
 test("facts-log and distill-trace read the audit and distill rows", () => {

@@ -21,7 +21,6 @@ export interface StoredHit {
 export interface RunRecord {
   sessionId: string;
   messageId: string | null;
-  trigger: "prompt";
   startedAt: number;
   landedAt: number | null;
   haikuMs: number | null;
@@ -44,7 +43,6 @@ export function toStored(hit: Hit): StoredHit {
   return {
     messageId: hit.messageId, sessionId: hit.sessionId, ts: hit.ts,
     title: oneLine(hit.sessionTitle ?? "untitled"), snippet: hit.snippet.slice(0, SNIPPET_CHARS),
-    ...(hit.fact ? { fact: hit.fact } : {}),
     ...(hit.episode ? { episode: hit.episode } : {}),
   };
 }
@@ -122,13 +120,13 @@ export function insertRun(run: RunRecord) {
   appendLog({ kind: "recall", level: run.error ? "error" : "info", ts: startedAt, sessionId, ref: messageId, durationMs: totalMs, text: recallText(run), data });
 }
 
-// The searchable text of a recall row names the trigger and the outcome.
+// The searchable text of a recall row names the outcome.
 function recallText(run: RunRecord): string {
   const terms = (run.query as { fts?: unknown } | null | undefined)?.fts;
   const suffix = Array.isArray(terms) && terms.length ? `; terms: ${terms.join(" ")}` : "";
-  if (run.error) return `${run.trigger} recall failed: ${run.error.slice(0, 300)}${suffix}`;
-  if (run.skippedReason) return `${run.trigger} recall skipped (${run.skippedReason})${suffix}`;
-  return `${run.trigger} recall injected ${run.hitIds?.length ?? 0} item(s): ${(run.hitIds ?? []).join(", ")}${suffix}`;
+  if (run.error) return `recall failed: ${run.error.slice(0, 300)}${suffix}`;
+  if (run.skippedReason) return `recall skipped (${run.skippedReason})${suffix}`;
+  return `recall injected ${run.hitIds?.length ?? 0} item(s): ${(run.hitIds ?? []).join(", ")}${suffix}`;
 }
 
 export interface RunRow extends RunRecord {
@@ -145,15 +143,12 @@ export interface LatencyStats {
   runs: number;
   avgMs: number | null;
   p95Ms: number | null;
-  under1s: number;
-  between1and2s: number;
-  over2s: number;
   landedBeforeTurnEndPct: number | null;
 }
 
 // Latency covers the runs that called the LLM and landed an entry: that is the delay a user can feel.
 export function latencyStats(db: Database | undefined, sample = 500): LatencyStats {
-  const empty = { runs: 0, avgMs: null, p95Ms: null, under1s: 0, between1and2s: 0, over2s: 0, landedBeforeTurnEndPct: null };
+  const empty = { runs: 0, avgMs: null, p95Ms: null, landedBeforeTurnEndPct: null };
   if (!db || !hasTable(db, "log")) return empty;
   const rows = db.query(`
     SELECT duration_ms AS total_ms, json_extract(data, '$.landedBeforeTurnEnd') AS landed_before_turn_end FROM log
@@ -167,9 +162,6 @@ export function latencyStats(db: Database | undefined, sample = 500): LatencySta
     runs: rows.length,
     avgMs: Math.round(totals.reduce((sum, ms) => sum + ms, 0) / totals.length),
     p95Ms: totals[Math.min(totals.length - 1, Math.ceil(totals.length * 0.95) - 1)],
-    under1s: totals.filter((ms) => ms < 1000).length,
-    between1and2s: totals.filter((ms) => ms >= 1000 && ms <= 2000).length,
-    over2s: totals.filter((ms) => ms > 2000).length,
     landedBeforeTurnEndPct: landed.length ? Math.round((100 * landed.filter((r) => r.landed_before_turn_end === 1).length) / landed.length) : null,
   };
 }
@@ -188,7 +180,7 @@ export function recallStatusLines(db: Database | undefined): string[] {
       : "recall latency: no runs yet",
   ];
   for (const row of recentRuns(db, 5)) {
-    lines.push(`  #${row.id} ${row.trigger} ${new Date(row.startedAt).toISOString().slice(0, 19)} ` +
+    lines.push(`  #${row.id} ${new Date(row.startedAt).toISOString().slice(0, 19)} ` +
       `total=${row.totalMs ?? "-"}ms hits=${row.hitIds?.length ?? 0} ` +
       `${row.skippedReason ? `skipped=${row.skippedReason}` : ""}${row.error ? ` error=${row.error.slice(0, 80)}` : ""}`.trimEnd());
   }

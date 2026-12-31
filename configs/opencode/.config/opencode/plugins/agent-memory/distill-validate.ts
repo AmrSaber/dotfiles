@@ -68,7 +68,7 @@ export function checkChange(db: Database, sessionID: string, today: string, scop
 }
 
 function withSourceBlocks(text: string, ids: string[], sessionID: string, today: string): string {
-  const block = `[source: ${ids.join(", ")} in ${sessionID}, ${today}]`;
+  const block = `[source: ${[...ids].sort().join(", ")} in ${sessionID}, ${today}]`;
   return text.split(/\n{2,}/).map((paragraph) => {
     const trimmed = paragraph.trim();
     return !trimmed || /^#{1,6}\s[^\n]*$/.test(trimmed) || trimmed.match(SOURCE_BLOCK) ? paragraph : `${paragraph.trimEnd()} ${block}`;
@@ -88,7 +88,11 @@ export function restatesPreference(root: string, content: string): boolean {
 }
 
 // A retry after a crash proposes the same source again: every source block already in the file means the fact is recorded.
+// The date is left out of the match, because a retry can land on a later day. One message can carry several facts, so
+// the text must also match or be close to what the file says.
 export function alreadyRecorded(content: string, existing: string): boolean {
   const blocks = content.match(SOURCE_BLOCK) ?? [];
-  return blocks.length > 0 && blocks.every((block) => existing.includes(block));
+  const statement = (text: string) => text.replace(/\[source:[^\]]*\]/g, " ").replace(/\s+/g, " ").trim();
+  return blocks.length > 0 && blocks.every((block) => existing.includes(block.replace(/\d{4}-\d{2}-\d{2}\s*\]$/, "")))
+    && (statement(existing).includes(statement(content)) || nearDuplicate(existing, content) !== undefined);
 }

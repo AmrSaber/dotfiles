@@ -202,9 +202,11 @@ async function writeFactAction(state: RunState, a: Record<string, any>): Promise
   if (checked.kind === "preference" && restatesPreference(state.root, checked.text)) return reject("duplicate_of_existing_preference");
   if (state.dryRun) return applied(state, { ...label, verdict: "write", reason: `would ${a.mode}` }, `would ${a.mode} ${path}`);
 
+  // The model sometimes copies read_fact's "(heading, not editable)" label into the heading.
+  const heading = typeof a.heading === "string" ? a.heading.replace(/\s*\([^()]*not editable\)\s*$/, "").trim() : "";
   const result = await writeFact({
     root: state.root, path, mode: a.mode, content: checked.text, description: typeof a.description === "string" ? a.description : undefined,
-    heading: typeof a.heading === "string" && a.heading.trim() ? a.heading : undefined, actor: "distiller", sessionId: state.sessionID, kind: checked.kind,
+    heading: heading || undefined, actor: "distiller", sessionId: state.sessionID, kind: checked.kind,
   });
   if (!result.ok) return reject(result.error, result.fix);
   if (!result.changed) return noop(state, label, "unchanged");

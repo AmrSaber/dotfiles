@@ -6,8 +6,7 @@ import type { Hit } from "./search";
 
 // How the cutoffs were calibrated: 136 real prompts, Haiku's query terms (6 per prompt for 127 of them), candidates
 // labelled by one judge model (Sonnet 5.5) as 0 (off topic), 1 (related) or 2 (clearly useful). The noise between
-// bootstrap splits is about +-0.3 on the episode cutoff. The data is in notes/agent-memory-calibration/ (report.md,
-// optimise-report.md, and the scripts to rerun them).
+// bootstrap splits is about +-0.3 on the episode cutoff. The calibration data and scripts were not kept.
 // Recalibrate after the query prompt changes (it sets the number and kind of terms) or the episode index grows.
 // Raw messages are not injected (the calibration also had a message cutoff): episodes carry the message ids, and the
 // agent fetches exact details with memory_search, memory_context and memory_get.

@@ -5,7 +5,7 @@ export interface Fact {
   description?: string;
 }
 
-// What a fact file is and how it is written. Shared by the agent instructions and the distiller.
+// What a fact file is and how it is written, for the distiller's prompt. The agent instructions are separate text.
 export const FACTS_RULES = [
   "## Organic facts",
   "Organic facts are Markdown files that hold knowledge you would otherwise have to rediscover: user preferences, decisions, project and tool knowledge, and findings from research or digging. Each file has a path and a front-matter description of what it helps with. Think of facts as factual skills that only contain information about certain topic.",
@@ -36,7 +36,7 @@ export const FACTS_RULES = [
 export function agentInstructions(): string {
   return [
     "## Organic facts",
-    "- Memory is automatic. A background job writes facts to the facts directory after each turn, and relevant facts and past messages are recalled for you.",
+    "- Memory is automatic. A background job writes facts to the facts directory every few turns or when the session goes idle, and relevant facts and episodes of past sessions are recalled for you.",
     "- Don't routinely write facts by hand. Write one only when the user asks you to record something, or for a finding that must be kept right now. Use `facts_write`.",
     "- Read facts with `facts_search` (keyword bags work best), or open the Markdown files listed in the `<organic-facts>` block. Read facts generously: a file might help even when its description doesn't name your task.",
     "- If you had to dig for information that a fact should have covered, tell the user or add it with `facts_write`.",

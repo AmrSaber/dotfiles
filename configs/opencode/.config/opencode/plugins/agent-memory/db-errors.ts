@@ -19,7 +19,10 @@ export function writeDbError(message: string): void {
 export function lastDbError(): { line: string; at: number } | undefined {
   try {
     const line = readFileSync(dbErrorsPath(), "utf8").trimEnd().split("\n").at(-1);
-    return line ? { line, at: statSync(dbErrorsPath()).mtimeMs } : undefined;
+    if (!line) return undefined;
+    // The line's own timestamp: a copied file gets a new mtime.
+    const at = Date.parse(/^\[([^\]]+)\]/.exec(line)?.[1] ?? "");
+    return { line, at: Number.isNaN(at) ? statSync(dbErrorsPath()).mtimeMs : at };
   } catch {
     return undefined;
   }

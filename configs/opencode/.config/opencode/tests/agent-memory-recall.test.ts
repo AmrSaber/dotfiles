@@ -395,7 +395,7 @@ test("a prompt triggers Haiku, searches other sessions only, adds one synthetic 
   expect(ctx.puts).toHaveLength(0);
   expect(ctx.lastModel).toEqual({ providerID: "amazon-bedrock", id: "global.anthropic.claude-haiku-5-5" });
   const [row] = workerRows();
-  expect(row).toMatchObject({ sessionId: "ses_now", messageId: "msg_1", trigger: "prompt", skippedReason: null, landedBeforeTurnEnd: true, injectedChars: sent.text.length });
+  expect(row).toMatchObject({ sessionId: "ses_now", messageId: "msg_1", skippedReason: null, landedBeforeTurnEnd: true, injectedChars: sent.text.length });
   expect(row.totalMs).toBeGreaterThanOrEqual(400);
   expect(row.hitIds).toEqual(["episode:1"]);
   expect(row.query).toMatchObject({
@@ -516,6 +516,20 @@ test("a synthetic recall message in the history never reaches the query prompt",
   await waitRows(1);
   expect(ctx.prompts[0]).toContain("Because the firewall drops 29418");
   expect(ctx.prompts[0]).not.toContain("ZZZUNIQUE");
+});
+
+test("a later prompt's query sees the agent's reply to the earlier prompt", async () => {
+  seedPast();
+  const ctx = fakeContext();
+  ctx.messages = [{ type: "user", id: "u1", text: "why is the gerrit ssh port blocked again?" }];
+  await start(ctx);
+  ctx.prompt("ses_now", "u1", "why is the gerrit ssh port blocked again?");
+  await waitRows(1);
+  ctx.messages = [...ctx.messages, { type: "assistant", id: "a1", content: [{ type: "text", text: "QQREPLY the firewall drops port 29418." }] }];
+  ctx.prompt("ses_now", "u2", "and how do we clone over http instead then?");
+  await waitRows(2);
+  expect(ctx.prompts[0]).not.toContain("QQREPLY");
+  expect(ctx.prompts[1]).toContain("QQREPLY the firewall drops port 29418.");
 });
 
 test("AGENT_MEMORY_RECALL=false turns the worker off entirely", async () => {
@@ -1071,13 +1085,13 @@ test("a subagent inherits the parent's opt-out unless it has its own flag", asyn
 
 // ---- statistics ------------------------------------------------------------------------------
 
-test("latency stats cover avg, p95, buckets and landed-before-turn-end", () => {
+test("latency stats cover avg, p95 and landed-before-turn-end", () => {
   const db = openOpsDb();
   for (const [ms, landed] of [[500, true], [900, true], [1500, false], [2500, true]] as const) {
     appendLog({ kind: "recall", ts: Date.now(), durationMs: ms, text: "run", data: { landedAt: 2, haikuMs: 1, landedBeforeTurnEnd: landed } });
   }
   const stats = latencyStats(db);
-  expect(stats).toMatchObject({ runs: 4, avgMs: 1350, p95Ms: 2500, under1s: 2, between1and2s: 1, over2s: 1, landedBeforeTurnEndPct: 75 });
+  expect(stats).toMatchObject({ runs: 4, avgMs: 1350, p95Ms: 2500, landedBeforeTurnEndPct: 75 });
   db.close();
 });
 

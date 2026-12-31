@@ -208,7 +208,7 @@ export function distillSummary(db: Database, ops: Database | undefined, now = Da
     factsReplacedWeek: week.replaced ?? 0,
     factsRemovedWeek: week.removed ?? 0,
     factsRejectedWeek: week.rejected ?? 0,
-    lastErrors: (logged ? queryLogs(logged, { kind: "distill", level: "error", limit: 3 }) : [])
+    lastErrors: (logged ? queryLogs(logged, { kind: "distill", level: "error", since: now - 7 * DAY_MS, limit: 3 }) : [])
       .map((row) => ({ at: row.ts, sessionId: row.sessionId!, error: row.data?.error })),
   };
 }

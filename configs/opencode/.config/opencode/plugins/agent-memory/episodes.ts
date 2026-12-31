@@ -23,7 +23,8 @@ export interface EpisodeRow {
   createdAt: number;
 }
 
-// Episodes rank above facts (1.1) and messages with an equal bm25 score: they are the distilled summary of both.
+// Episode scores beat a message with an equal bm25 score, because an episode is a distilled summary. Recall's cutoff
+// divides the boost out again.
 export const EPISODE_BOOST = 1.2;
 const SUMMARY_CHARS = 600;
 

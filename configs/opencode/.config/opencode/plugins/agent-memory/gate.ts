@@ -38,7 +38,7 @@ yes okay sure thanks`.split(/\s+/));
 
 const MAX_CHEAP_TERMS = 8;
 
-// Keywords for the no-LLM search: the longest distinct tokens, because long tokens tend to be rarer.
+// Keywords for the distiller's search of the facts that match an excerpt: the longest distinct tokens, because long tokens tend to be rarer.
 export function cheapTerms(text: string): string[] {
   const seen = new Set<string>();
   const tokens: string[] = [];
