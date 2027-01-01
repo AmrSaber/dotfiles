@@ -2,7 +2,7 @@
   "servers": {
     // Development tools
     "github": {
-      "description": "GitHub API. Use for anything github-related.",
+      "description": "GitHub API. Use for anything github-related. Always try to reach Github through this server first, if it fails, use gh CLI.",
       "enabled": "{cmd:kv get github:pat -q}",
       "server": {
         "url": "https://api.githubcopilot.com/mcp/",
