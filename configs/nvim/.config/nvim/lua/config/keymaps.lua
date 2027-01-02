@@ -82,6 +82,25 @@ Snacks.toggle({
   end,
 }):map("<leader>ud")
 
+-- Range format. conform computes the end column of a linewise selection as
+-- #line - 1, which is -1 when the selection ends on an empty line. Neovim 0.13's
+-- vim.range.mark rejects that ("index out of range"), so build the range here
+-- with the column clamped to 0.
+keymap.set("x", "<leader>cf", function()
+  local a, b = vim.fn.getpos("v"), vim.fn.getpos(".")
+  if a[2] > b[2] or (a[2] == b[2] and a[3] > b[3]) then
+    a, b = b, a
+  end
+  local linewise = vim.fn.mode() == "V"
+  local end_line = vim.api.nvim_buf_get_lines(0, b[2] - 1, b[2], true)[1]
+  local range = {
+    start = { a[2], linewise and 0 or a[3] - 1 },
+    ["end"] = { b[2], math.max((linewise and #end_line or b[3]) - 1, 0) },
+  }
+  vim.cmd("normal! \27") -- Exit visual mode
+  require("conform").format({ range = range })
+end, { desc = "Format" })
+
 -- Markdown: toggle checklist item
 keymap.set("n", "<C-Space>", function()
   local line = vim.api.nvim_get_current_line()

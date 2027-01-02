@@ -1,0 +1,4 @@
+# MD060 (table alignment) is opt-in. Enable it so <leader>cf formats tables in nvim.
+[MD060]
+enabled = true
+style = "aligned"
